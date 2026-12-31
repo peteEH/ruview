@@ -1,0 +1,77 @@
+menu "RuView CSI Node Configuration"
+
+    choice RUVIEW_NODE_ROLE
+        prompt "Node Role"
+        default RUVIEW_ROLE_RX_NODE
+        help
+            Select whether this ESP32-S3/C3 captures CSI and streams it to the
+            RuView host server (RX) or acts as a dedicated ESP-NOW beacon
+            transmitter (TX) for stable packet cadence.
+
+        config RUVIEW_ROLE_RX_NODE
+            bool "CSI Receiver Node (streams UDP / Serial)"
+        config RUVIEW_ROLE_TX_BEACON
+            bool "Dedicated TX Beacon Node (ESP-NOW broadcast)"
+    endchoice
+
+    config RUVIEW_NODE_ID
+        int "Node ID (1..255)"
+        range 1 255
+        default 1
+        help
+            Unique numeric identifier for this sensor node in a multi-node mesh.
+
+    config RUVIEW_WIFI_SSID
+        string "Wi-Fi SSID"
+        default "YourWiFiSSID"
+        help
+            SSID of the 2.4 GHz Wi-Fi network used for UDP streaming (RX mode).
+
+    config RUVIEW_WIFI_PASSWORD
+        string "Wi-Fi Password"
+        default "YourWiFiPassword"
+        help
+            Password for the 2.4 GHz Wi-Fi network.
+
+    config RUVIEW_HOST_IP
+        string "RuView Host IP Address"
+        default "192.168.1.100"
+        help
+            IPv4 address of the computer running the RuView Python host server.
+
+    config RUVIEW_HOST_PORT
+        int "RuView Host UDP Port"
+        range 1024 65535
+        default 5005
+        help
+            UDP port where the RuView host server listens for binary CSI frames.
+
+    config RUVIEW_WIFI_CHANNEL
+        int "2.4 GHz Wi-Fi Channel (TX Beacon mode)"
+        range 1 13
+        default 6
+        help
+            Fixed 2.4 GHz channel used by TX beacon mode (match your AP channel).
+
+    config RUVIEW_TX_RATE_HZ
+        int "TX Beacon Rate (Hz)"
+        range 5 100
+        default 25
+        help
+            Number of ESP-NOW broadcast frames sent per second in TX beacon mode.
+
+    config RUVIEW_SERIAL_CSV
+        bool "Also print Espressif CSI_DATA CSV over UART"
+        default n
+        help
+            Emit standard CSI_DATA lines over serial for USB-tethered capture.
+            Keep disabled when using high-rate UDP streaming to reduce jitter.
+
+    config RUVIEW_TARGET_SAMPLE_HZ
+        int "Max RX CSI forward rate (Hz)"
+        range 5 100
+        default 25
+        help
+            Rate limit for forwarding CSI frames to the host server.
+
+endmenu

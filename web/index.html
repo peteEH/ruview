@@ -1,0 +1,352 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="color-scheme" content="dark light">
+  <meta name="description" content="RuView Wi-Fi CSI Spatial Intelligence & Pose Estimation console for ESP32-S3 and ESP32-C3 multi-node meshes.">
+  <title>RuView — Wi-Fi CSI Spatial Intelligence</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 28 28' fill='none' stroke='%2338d9f5' stroke-width='2.4' stroke-linecap='round'%3E%3Ccircle cx='14' cy='14' r='3' fill='%2338d9f5' stroke='none'/%3E%3Cpath d='M8.5 19.5a7.8 7.8 0 0 1 0-11'/%3E%3Cpath d='M19.5 8.5a7.8 7.8 0 0 1 0 11'/%3E%3C/svg%3E">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+  <a href="#main-content" class="skip-link visually-hidden">Skip to spatial console</a>
+
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-mark" aria-hidden="true">
+        <svg viewBox="0 0 28 28" width="24" height="24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+          <circle cx="14" cy="14" r="3" fill="currentColor" stroke="none"></circle>
+          <path d="M8.5 19.5a7.8 7.8 0 0 1 0-11"></path>
+          <path d="M19.5 8.5a7.8 7.8 0 0 1 0 11"></path>
+          <path d="M4.8 23.2a13 13 0 0 1 0-18.4" opacity="0.55"></path>
+          <path d="M23.2 4.8a13 13 0 0 1 0 18.4" opacity="0.55"></path>
+        </svg>
+      </div>
+      <div>
+        <h1 class="brand-title">RuView</h1>
+        <p class="brand-subtitle">ESP32 Wi-Fi CSI Spatial Console</p>
+      </div>
+    </div>
+
+    <div class="controls-bar">
+      <div class="control-group">
+        <label for="source-mode" class="control-label">Source</label>
+        <select id="source-mode" class="select-input">
+          <option value="sim">Simulator</option>
+          <option value="udp">ESP32 UDP :5005</option>
+          <option value="serial">Serial CSV</option>
+          <option value="replay">Replay File</option>
+        </select>
+      </div>
+
+      <div class="control-group" id="mesh-group">
+        <label for="mesh-select" class="control-label">Mesh</label>
+        <select id="mesh-select" class="select-input">
+          <option value="3">3-Node RX</option>
+          <option value="1">1-Node RX</option>
+        </select>
+      </div>
+
+      <div class="control-group" id="scenario-group">
+        <label for="scenario-select" class="control-label">Scenario</label>
+        <select id="scenario-select" class="select-input">
+          <option value="walking">Walking</option>
+          <option value="breathing">Breathing (16 BPM)</option>
+          <option value="standing">Standing</option>
+          <option value="sitting">Sitting</option>
+          <option value="waving">Waving</option>
+          <option value="lying">Lying Down</option>
+          <option value="empty">Empty Room</option>
+        </select>
+      </div>
+
+      <button type="button" id="calibrate-btn" class="btn btn-secondary">Calibrate</button>
+      <button type="button" id="record-btn" class="btn btn-secondary" aria-pressed="false">Record</button>
+      <button type="button" id="reset-layout-btn" class="btn btn-ghost" title="Reset TX/RX node positions">Reset Nodes</button>
+      <button type="button" id="theme-btn" class="btn btn-ghost" aria-label="Toggle color theme">
+        <span id="theme-label">Light</span>
+      </button>
+      <span id="conn-status" class="conn-indicator" aria-live="polite">Connecting</span>
+    </div>
+  </header>
+
+  <main id="main-content" class="console-grid">
+    <!-- Primary Spatial View -->
+    <section class="panel spatial-panel" aria-labelledby="spatial-heading">
+      <div class="panel-header">
+        <div>
+          <h2 id="spatial-heading" class="panel-title">Through-Wall Spatial Field</h2>
+          <p class="panel-meta">Drag TX/RX nodes to match room geometry · weighted link fusion &amp; rough COCO-17 pose</p>
+        </div>
+        <div class="panel-actions">
+          <label class="toggle-check" for="heatmap-toggle">
+            <input type="checkbox" id="heatmap-toggle" checked>
+            <span>Zone heatmap</span>
+          </label>
+          <label class="toggle-check" for="wall-toggle">
+            <input type="checkbox" id="wall-toggle" checked>
+            <span>Wall attenuation</span>
+          </label>
+          <output id="pose-readout" class="pose-output" aria-live="polite">INITIALIZING</output>
+        </div>
+      </div>
+
+      <div id="alert-banner" class="alert-banner hidden" role="alert" aria-live="assertive"></div>
+
+      <div class="canvas-wrap spatial-canvas-wrap">
+        <canvas id="spatial-canvas" role="img" aria-label="Interactive RF spatial disturbance map with draggable ESP32 transmitter and receiver nodes, 2D Fresnel zone heatmap, and estimated 17-keypoint human pose skeleton"></canvas>
+      </div>
+
+      <div class="spatial-footer">
+        <div class="inline-metric">
+          <span class="metric-key">Active Mesh</span>
+          <span class="metric-val mono">TX + <span id="rx-count">3</span> RX · Ch <span id="tx-channel">6</span></span>
+        </div>
+        <div class="inline-metric">
+          <span class="metric-key">Zone</span>
+          <span class="metric-val mono" id="active-zone">—</span>
+        </div>
+        <div class="inline-metric">
+          <span class="metric-key">Localization</span>
+          <span class="metric-val mono" id="loc-coords">—</span>
+        </div>
+        <div class="inline-metric">
+          <span class="metric-key">Pose Conf</span>
+          <span class="metric-val mono" id="pose-conf">—</span>
+        </div>
+        <span id="rx-subcarriers" class="visually-hidden">56</span>
+      </div>
+    </section>
+
+    <!-- Right Telemetry Rail -->
+    <aside class="telemetry-rail" aria-label="Live sensing telemetry">
+      <section class="panel metric-panel" aria-labelledby="presence-heading">
+        <div class="panel-header compact">
+          <h2 id="presence-heading" class="panel-title">Presence &amp; Occupancy</h2>
+          <output id="presence-state" class="status-tag" aria-live="polite">EMPTY</output>
+        </div>
+        <div class="big-stat-row">
+          <span id="presence-score" class="big-stat mono">0%</span>
+          <span class="stat-sub mono">threshold <span id="threshold-display">30%</span></span>
+        </div>
+        <div class="meter-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="presence-meter-track">
+          <div class="meter-fill" id="presence-meter"></div>
+          <div class="meter-threshold" id="threshold-marker" style="left: 30%;"></div>
+        </div>
+        <div class="slider-row">
+          <label for="threshold-slider" class="control-label">Sensitivity</label>
+          <input type="range" id="threshold-slider" min="10" max="80" step="2" value="30">
+        </div>
+      </section>
+
+      <section class="panel metric-panel" aria-labelledby="vitals-heading">
+        <div class="panel-header compact">
+          <h2 id="vitals-heading" class="panel-title">Respiratory Signal</h2>
+          <span class="panel-meta mono">0.1–0.5 Hz</span>
+        </div>
+        <div class="big-stat-row">
+          <span id="breathing-bpm" class="big-stat mono">—</span>
+          <span class="stat-unit">BPM</span>
+          <span class="stat-sub mono" id="breathing-conf">conf —</span>
+        </div>
+        <div class="canvas-wrap wave-canvas-wrap">
+          <canvas id="breath-canvas" role="img" aria-label="Live respiratory waveform derived from center CSI subcarriers"></canvas>
+        </div>
+      </section>
+
+      <section class="panel metric-panel" aria-labelledby="rf-heading">
+        <div class="panel-header compact">
+          <h2 id="rf-heading" class="panel-title">RF Link Telemetry</h2>
+        </div>
+        <dl class="kv-grid">
+          <div class="kv-item">
+            <dt>Motion Index</dt>
+            <dd class="mono" id="motion-index">0.00</dd>
+          </div>
+          <div class="kv-item">
+            <dt>RSSI</dt>
+            <dd class="mono" id="rssi-val">— dBm</dd>
+          </div>
+          <div class="kv-item">
+            <dt>Noise Floor</dt>
+            <dd class="mono" id="noise-val">— dBm</dd>
+          </div>
+          <div class="kv-item">
+            <dt>Aggregate Rate</dt>
+            <dd class="mono" id="rate-val">— Hz</dd>
+          </div>
+        </dl>
+        <div class="nodes-list" id="nodes-list" aria-label="Connected ESP32 sensor nodes"></div>
+      </section>
+    </aside>
+
+    <!-- Signal Workbench -->
+    <section class="panel signal-panel" aria-labelledby="amp-heading">
+      <div class="panel-header compact">
+        <h2 id="amp-heading" class="panel-title">CSI Amplitude Spectrum</h2>
+        <span class="panel-meta">Live vs. baseline</span>
+      </div>
+      <div class="canvas-wrap signal-canvas-wrap">
+        <canvas id="amp-canvas" role="img" aria-label="Subcarrier CSI amplitude compared against calibrated empty-room baseline"></canvas>
+      </div>
+    </section>
+
+    <section class="panel signal-panel" aria-labelledby="waterfall-heading">
+      <div class="panel-header compact">
+        <h2 id="waterfall-heading" class="panel-title">Disturbance Waterfall</h2>
+        <span class="panel-meta">Time × Subcarrier</span>
+      </div>
+      <div class="canvas-wrap signal-canvas-wrap">
+        <canvas id="waterfall-canvas" role="img" aria-label="Rolling heatmap spectrogram of CSI amplitude residuals over time"></canvas>
+      </div>
+    </section>
+
+    <section class="panel signal-panel" aria-labelledby="phase-heading">
+      <div class="panel-header compact">
+        <h2 id="phase-heading" class="panel-title">Sanitized Phase</h2>
+        <span class="panel-meta">CFO/SFO detrended</span>
+      </div>
+      <div class="canvas-wrap signal-canvas-wrap">
+        <canvas id="phase-canvas" role="img" aria-label="Linearly sanitized Wi-Fi CSI phase across OFDM subcarriers"></canvas>
+      </div>
+    </section>
+
+    <!-- Phase 2: Event Timeline & Recordings/Replay -->
+    <section class="panel events-panel" aria-labelledby="events-heading">
+      <div class="panel-header compact">
+        <h2 id="events-heading" class="panel-title">Event Timeline</h2>
+        <span class="panel-meta">State transitions &amp; fall alerts</span>
+      </div>
+      <ul class="event-list" id="event-list" aria-live="polite">
+        <li class="event-empty">Waiting for sensing events…</li>
+      </ul>
+    </section>
+
+    <section class="panel replay-panel" aria-labelledby="replay-heading">
+      <div class="panel-header compact">
+        <div>
+          <h2 id="replay-heading" class="panel-title">Captures &amp; Replay</h2>
+          <p class="panel-meta" id="replay-meta">Record raw JSONL CSI sessions for replay or ML training</p>
+        </div>
+        <div class="panel-actions">
+          <button type="button" id="refresh-recordings-btn" class="btn btn-ghost btn-sm">Refresh</button>
+          <button type="button" id="stop-replay-btn" class="btn btn-secondary btn-sm hidden">Stop Replay</button>
+        </div>
+      </div>
+      <div id="recordings-list" class="recordings-list">
+        <p class="event-empty">No saved recordings yet. Click <strong>Record</strong> above to capture CSI frames.</p>
+      </div>
+    </section>
+
+    <!-- Phase 3: Pure-RF Guided Labeling & Classifier Training (Zero Cameras) -->
+    <section class="panel training-panel" aria-labelledby="training-heading">
+      <div class="panel-header compact">
+        <div>
+          <h2 id="training-heading" class="panel-title">Pure-RF Classifier Training (No Camera)</h2>
+          <p class="panel-meta">Capture timer-labeled RF windows &amp; train the lightweight Gaussian Naive Bayes model</p>
+        </div>
+        <output id="model-badge" class="status-tag mono" aria-live="polite">UNTRAINED</output>
+      </div>
+
+      <div class="training-controls">
+        <div class="control-group">
+          <label for="label-select" class="control-label">Label</label>
+          <select id="label-select" class="select-input">
+            <option value="empty">empty</option>
+            <option value="standing">standing</option>
+            <option value="breathing">breathing</option>
+            <option value="sitting">sitting</option>
+            <option value="walking">walking</option>
+            <option value="waving">waving</option>
+            <option value="lying">lying</option>
+          </select>
+        </div>
+
+        <div class="control-group">
+          <label for="duration-select" class="control-label">Duration</label>
+          <select id="duration-select" class="select-input">
+            <option value="4">4s</option>
+            <option value="6" selected>6s</option>
+            <option value="10">10s</option>
+          </select>
+        </div>
+
+        <button type="button" id="guided-btn" class="btn btn-secondary">Guided Capture</button>
+        <button type="button" id="train-rf-btn" class="btn btn-secondary">Train RF Model</button>
+        <span id="guided-status" class="mono training-status" aria-live="polite"></span>
+      </div>
+
+      <div id="rf-probs-row" class="rf-probs-row" aria-label="Live pure-RF class probabilities">
+        <span class="event-empty">Click <strong>Train RF Model</strong> to fit from labeled captures (or auto-bootstrap in simulator mode).</span>
+      </div>
+    </section>
+
+    <!-- Phase 4: Longitudinal Trends (SQLite) -->
+    <section class="panel trends-panel" aria-labelledby="trends-heading">
+      <div class="panel-header compact">
+        <div>
+          <h2 id="trends-heading" class="panel-title">Longitudinal Trends (SQLite)</h2>
+          <p class="panel-meta">60-min rolling occupancy, breathing &amp; fall history</p>
+        </div>
+        <span id="history-samples" class="panel-meta mono">0 samples</span>
+      </div>
+      <dl class="kv-grid quad-grid">
+        <div class="kv-item">
+          <dt>Occupancy</dt>
+          <dd class="mono" id="hist-occ">—%</dd>
+        </div>
+        <div class="kv-item">
+          <dt>Avg BPM</dt>
+          <dd class="mono" id="hist-bpm">—</dd>
+        </div>
+        <div class="kv-item">
+          <dt>Peak Motion</dt>
+          <dd class="mono" id="hist-peak">—</dd>
+        </div>
+        <div class="kv-item">
+          <dt>Fall Alerts</dt>
+          <dd class="mono" id="hist-falls">0</dd>
+        </div>
+      </dl>
+      <div class="canvas-wrap wave-canvas-wrap">
+        <canvas id="trends-canvas" role="img" aria-label="SQLite longitudinal trend chart of presence score and motion index"></canvas>
+      </div>
+    </section>
+
+    <!-- Phase 4: Automation & UDP Security -->
+    <section class="panel ops-panel" aria-labelledby="ops-heading">
+      <div class="panel-header compact">
+        <div>
+          <h2 id="ops-heading" class="panel-title">Integrations &amp; UDP Security</h2>
+          <p class="panel-meta">Home Assistant MQTT discovery, webhooks &amp; :5005 CIDR allowlist</p>
+        </div>
+        <span id="security-badge" class="status-tag mono">ALLOWLIST ACTIVE</span>
+      </div>
+      <div class="ops-row">
+        <label for="webhook-url" class="control-label">Webhook</label>
+        <input id="webhook-url" type="url" class="select-input ops-input" placeholder="http://homeassistant.local:8123/api/webhook/ruview">
+        <button type="button" id="webhook-save-btn" class="btn btn-secondary btn-sm">Save</button>
+        <button type="button" id="ha-export-btn" class="btn btn-ghost btn-sm">HA MQTT JSON</button>
+      </div>
+      <div class="ops-meta mono">
+        <span id="allowlist-summary">CIDRs: 127.0.0.0/8, 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16</span>
+        <span id="webhook-status">Webhook idle</span>
+      </div>
+    </section>
+  </main>
+
+  <footer class="footer-note">
+    <p>
+      <strong>Physical note:</strong> Presence, motion, and breathing detection operate directly on ESP32-S3/C3 CSI residuals.
+      Drag TX/RX nodes on the spatial canvas to reflect your room geometry. Pose estimation uses a baseline heuristic mapper until a trained model is loaded.
+    </p>
+    <p class="mono" id="recording-status" aria-live="polite"></p>
+  </footer>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

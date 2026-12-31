@@ -1,0 +1,18 @@
+# Enable Wi-Fi CSI capture (required for esp_wifi_set_csi_rx_cb)
+CONFIG_ESP_WIFI_CSI_ENABLED=y
+
+# Keep FreeRTOS tick rate responsive for packet cadence timing
+CONFIG_FREERTOS_HZ=1000
+
+# Increase Wi-Fi RX buffers for smoother burst capture
+CONFIG_ESP_WIFI_STATIC_RX_BUFFER_NUM=16
+CONFIG_ESP_WIFI_DYNAMIC_RX_BUFFER_NUM=32
+CONFIG_ESP_WIFI_AMPDU_RX_ENABLED=n
+
+# Console output over USB/UART
+CONFIG_ESP_CONSOLE_UART_BAUDRATE=921600
+CONFIG_LOG_DEFAULT_LEVEL_INFO=y
+
+# LWIP tuning for UDP telemetry bursts
+CONFIG_LWIP_UDP_RECVMBOX_SIZE=16
+CONFIG_LWIP_MAX_SOCKETS=10
