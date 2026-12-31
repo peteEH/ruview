@@ -69,6 +69,32 @@
   const webhookSaveBtn = document.getElementById("webhook-save-btn");
   const webhookStatusEl = document.getElementById("webhook-status");
   const haExportBtn = document.getElementById("ha-export-btn");
+  const poseToggleEl = document.getElementById("pose-toggle");
+  const agcToggleEl = document.getElementById("agc-toggle");
+  const maskToggleEl = document.getElementById("mask-toggle");
+  const domHzReadoutEl = document.getElementById("dom-hz-readout");
+  const diagHealthEl = document.getElementById("diag-health");
+  const replayTransportEl = document.getElementById("replay-transport");
+  const replayPauseBtn = document.getElementById("replay-pause-btn");
+  const replaySpeedSelectEl = document.getElementById("replay-speed-select");
+  const replayScrubberEl = document.getElementById("replay-scrubber");
+  const replayFrameCounterEl = document.getElementById("replay-frame-counter");
+  const serialPortSelectEl = document.getElementById("serial-port-select");
+  const serialBaudSelectEl = document.getElementById("serial-baud-select");
+  const serialRefreshBtn = document.getElementById("serial-refresh-btn");
+  const serialConnectBtn = document.getElementById("serial-connect-btn");
+  const serialStatusEl = document.getElementById("serial-status");
+  const sessionNotesEl = document.getElementById("session-notes");
+  const sequenceBtn = document.getElementById("sequence-btn");
+  const confusionWrapEl = document.getElementById("confusion-wrap");
+  const whFallEl = document.getElementById("wh-fall");
+  const whPresenceEl = document.getElementById("wh-presence");
+  const webhookTestBtn = document.getElementById("webhook-test-btn");
+  const mqttHostEl = document.getElementById("mqtt-host");
+  const mqttPrefixEl = document.getElementById("mqtt-prefix");
+  const mqttSaveBtn = document.getElementById("mqtt-save-btn");
+  const allowlistInputEl = document.getElementById("allowlist-input");
+  const allowlistSaveBtn = document.getElementById("allowlist-save-btn");
 
   const canvases = {
     spatial: document.getElementById("spatial-canvas"),
@@ -77,6 +103,7 @@
     waterfall: document.getElementById("waterfall-canvas"),
     phase: document.getElementById("phase-canvas"),
     trends: document.getElementById("trends-canvas"),
+    doppler: document.getElementById("doppler-canvas"),
   };
 
   // Rolling state buffers
@@ -249,6 +276,24 @@
     );
   });
 
+  if (poseToggleEl) {
+    poseToggleEl.addEventListener("change", () => {
+      if (lastData) drawSpatial(lastData);
+    });
+  }
+
+  if (agcToggleEl) {
+    agcToggleEl.addEventListener("change", () => {
+      sendCommand("config", { agc_enabled: agcToggleEl.checked }, "/api/config");
+    });
+  }
+
+  if (maskToggleEl) {
+    maskToggleEl.addEventListener("change", () => {
+      sendCommand("config", { mask_null_subcarriers: maskToggleEl.checked }, "/api/config");
+    });
+  }
+
   if (heatmapToggleEl) {
     heatmapToggleEl.addEventListener("change", () => {
       if (lastData) drawSpatial(lastData);
@@ -259,8 +304,19 @@
     guidedBtn.addEventListener("click", () => {
       const label = labelSelectEl.value;
       const duration_s = Number(durationSelectEl.value);
+      const notes = sessionNotesEl ? sessionNotesEl.value.trim() : "";
       guidedStatusEl.textContent = `Starting ${label} (${duration_s}s)…`;
-      sendCommand("guided_start", { label, duration_s }, "/api/training/guided/start");
+      sendCommand("guided_start", { label, duration_s, notes }, "/api/training/guided/start");
+    });
+  }
+
+  if (sequenceBtn) {
+    sequenceBtn.addEventListener("click", () => {
+      const duration_s = Number(durationSelectEl.value);
+      const notes = sessionNotesEl ? sessionNotesEl.value.trim() : "";
+      const labels = ["empty", "standing", "breathing", "walking", "lying"];
+      guidedStatusEl.textContent = `Sequence wizard (${labels.length}×${duration_s}s)…`;
+      sendCommand("guided_sequence", { labels, duration_s, notes }, "/api/training/guided/sequence");
     });
   }
 
@@ -277,16 +333,145 @@
     });
   }
 
+  // Replay transport controls
+  let replayPaused = false;
+  if (replayPauseBtn) {
+    replayPauseBtn.addEventListener("click", () => {
+      replayPaused = !replayPaused;
+      replayPauseBtn.textContent = replayPaused ? "Resume" : "Pause";
+      sendCommand("replay_control", { paused: replayPaused }, "/api/replay/control");
+    });
+  }
+  if (replaySpeedSelectEl) {
+    replaySpeedSelectEl.addEventListener("change", () => {
+      sendCommand(
+        "replay_control",
+        { speed: Number(replaySpeedSelectEl.value) },
+        "/api/replay/control"
+      );
+    });
+  }
+  if (replayScrubberEl) {
+    replayScrubberEl.addEventListener("change", () => {
+      sendCommand(
+        "replay_control",
+        { seek_index: Number(replayScrubberEl.value) },
+        "/api/replay/control"
+      );
+    });
+  }
+
+  // USB Serial controls
+  async function scanSerialPorts() {
+    if (!serialPortSelectEl) return;
+    try {
+      const res = await fetch("/api/serial/ports");
+      const data = await res.json();
+      const ports = data.ports || [];
+      if (ports.length === 0) {
+        serialPortSelectEl.innerHTML = '<option value="">No USB serial ports detected</option>';
+      } else {
+        serialPortSelectEl.innerHTML = ports
+          .map((p) => `<option value="${p.device}">${p.device} — ${p.description}</option>`)
+          .join("");
+      }
+      if (serialStatusEl && data.status) {
+        serialStatusEl.textContent = data.status.available
+          ? data.status.running
+            ? `Connected (${data.status.frames_read} frames)`
+            : "Ready"
+          : "pyserial missing";
+      }
+    } catch {
+      if (serialStatusEl) serialStatusEl.textContent = "scan failed";
+    }
+  }
+  if (serialRefreshBtn) serialRefreshBtn.addEventListener("click", scanSerialPorts);
+  if (serialConnectBtn) {
+    serialConnectBtn.addEventListener("click", async () => {
+      const isConnected = serialConnectBtn.textContent === "Disconnect";
+      if (isConnected) {
+        await postJson("/api/serial/disconnect");
+        serialConnectBtn.textContent = "Connect";
+        if (serialStatusEl) serialStatusEl.textContent = "Disconnected";
+        return;
+      }
+      const port = serialPortSelectEl.value;
+      if (!port) {
+        if (serialStatusEl) serialStatusEl.textContent = "Pick a port first";
+        return;
+      }
+      const res = await postJson("/api/serial/connect", {
+        port,
+        baudrate: Number(serialBaudSelectEl.value),
+        node_id: 1,
+      });
+      if (res && res.ok) {
+        serialConnectBtn.textContent = "Disconnect";
+        sourceModeEl.value = "serial";
+        syncModeControls("serial");
+        if (serialStatusEl) serialStatusEl.textContent = `Connected ${port}`;
+      } else if (serialStatusEl) {
+        serialStatusEl.textContent = (res && res.detail) || "Connect failed";
+      }
+    });
+  }
+
   if (webhookSaveBtn && webhookUrlEl) {
     webhookSaveBtn.addEventListener("click", async () => {
       const url = webhookUrlEl.value.trim();
+      const events = [];
+      if (whFallEl && whFallEl.checked) events.push("fall");
+      if (whPresenceEl && whPresenceEl.checked) events.push("presence");
       const res = await postJson("/api/integrations/config", {
         webhook_url: url,
         webhook_enabled: Boolean(url),
+        webhook_events: events,
       });
       if (res && webhookStatusEl) {
         webhookStatusEl.textContent = url ? "Webhook saved (enabled)" : "Webhook disabled";
       }
+    });
+  }
+
+  if (webhookTestBtn) {
+    webhookTestBtn.addEventListener("click", async () => {
+      const res = await postJson("/api/integrations/test", {});
+      if (webhookStatusEl) {
+        webhookStatusEl.textContent = res && res.dispatched ? "Test webhook sent" : "Set webhook URL first";
+      }
+    });
+  }
+
+  if (mqttSaveBtn && mqttHostEl) {
+    mqttSaveBtn.addEventListener("click", async () => {
+      const host = mqttHostEl.value.trim();
+      const prefix = mqttPrefixEl ? mqttPrefixEl.value.trim() : "ruview/living_room";
+      const res = await postJson("/api/integrations/config", {
+        mqtt_host: host,
+        mqtt_topic_prefix: prefix,
+        mqtt_enabled: Boolean(host),
+      });
+      if (res && webhookStatusEl) {
+        if (!res.mqtt_library_installed) {
+          webhookStatusEl.textContent = "MQTT saved (install paho-mqtt to connect)";
+        } else if (res.mqtt_connected) {
+          webhookStatusEl.textContent = `MQTT connected (${host})`;
+        } else {
+          webhookStatusEl.textContent = res.mqtt_last_error || "MQTT connecting…";
+        }
+      }
+    });
+  }
+
+  if (allowlistSaveBtn && allowlistInputEl) {
+    allowlistSaveBtn.addEventListener("click", async () => {
+      const cidrs = allowlistInputEl.value
+        .split(",")
+        .map((s) => s.trim())
+        .filter(Boolean);
+      sendCommand("allowlist", { cidrs }, "/api/security/allowlist");
+      if (allowlistSummaryEl) allowlistSummaryEl.textContent = `CIDRs: ${cidrs.join(", ")}`;
     });
   }
 
@@ -589,8 +774,9 @@
       }
     }
 
-    // Draw COCO-17 skeleton
-    if (d.present && d.keypoints && d.keypoints.length === 17) {
+    // Draw COCO-17 skeleton only when Pose overlay is enabled
+    const showPose = !poseToggleEl || poseToggleEl.checked;
+    if (showPose && d.present && d.keypoints && d.keypoints.length === 17) {
       const boneColor = d.pose === "lying" ? alert : d.motion_index > 0.45 ? warn : ok;
       ctx.lineCap = "round";
       ctx.lineJoin = "round";
@@ -844,6 +1030,31 @@
     ctx.stroke();
   }
 
+  function drawDoppler(d) {
+    if (!canvases.doppler) return;
+    const { ctx, w, h } = resizeCanvas(canvases.doppler);
+    ctx.fillStyle = cssVar("--canvas-bg");
+    ctx.fillRect(0, 0, w, h);
+
+    const bins = d.doppler_spectrum || [];
+    if (bins.length === 0) return;
+    const gap = 3;
+    const barW = Math.max(4, (w - gap * (bins.length + 1)) / bins.length);
+    const accent = cssVar("--accent");
+    const warn = cssVar("--signal-warn");
+    const ok = cssVar("--signal-ok");
+
+    bins.forEach((v, i) => {
+      const mag = Math.max(0.02, Math.min(1, Number(v || 0)));
+      const bh = mag * (h - 16);
+      const x = gap + i * (barW + gap);
+      const y = h - 4 - bh;
+      // Color by physical frequency band: breathing (low), gesture (mid), walking (high)
+      ctx.fillStyle = i < 3 ? ok : i < 7 ? accent : warn;
+      ctx.fillRect(x, y, barW, bh);
+    });
+  }
+
   function drawAll(d) {
     drawSpatial(d);
     drawBreath();
@@ -851,6 +1062,7 @@
     drawWaterfall();
     drawPhase(d);
     drawTrends();
+    drawDoppler(d);
   }
 
   function updateDom(d) {
@@ -886,25 +1098,46 @@
       activeZoneEl.textContent = d.active_zone || "—";
     }
 
-    // Guided RF capture countdown
+    // Guided RF capture countdown (single or multi-step wizard)
     if (guidedStatusEl) {
       if (d.guided && d.guided.active) {
-        guidedStatusEl.textContent = `LABELING "${d.guided.label}" · ${d.guided.remaining_s.toFixed(1)}s left`;
+        const q = d.guided.queue_remaining ? ` (+${d.guided.queue_remaining} queued)` : "";
+        guidedStatusEl.textContent = `LABELING "${d.guided.label}" · ${d.guided.remaining_s.toFixed(1)}s${q}`;
       } else if (guidedStatusEl.textContent.startsWith("LABELING")) {
         guidedStatusEl.textContent = "Capture saved";
         loadRecordings();
       }
     }
 
-    // Pure-RF model status & class probabilities
+    // Pure-RF model status, holdout validation accuracy, confusion matrix & class probabilities
     if (modelBadgeEl && d.rf_model) {
       if (d.rf_model.trained) {
-        const acc = Math.round((d.rf_model.train_accuracy || 0) * 100);
-        modelBadgeEl.textContent = `TRAINED · ${acc}% (${d.rf_model.total_samples})`;
+        const valAcc = Math.round((d.rf_model.val_accuracy ?? d.rf_model.train_accuracy ?? 0) * 100);
+        const trAcc = Math.round((d.rf_model.train_accuracy || 0) * 100);
+        modelBadgeEl.textContent = `TRAINED · VAL ${valAcc}% / TR ${trAcc}% (${d.rf_model.total_samples})`;
         modelBadgeEl.classList.add("present");
       } else {
         modelBadgeEl.textContent = "UNTRAINED";
         modelBadgeEl.classList.remove("present");
+      }
+      if (confusionWrapEl && d.rf_model.trained && d.rf_model.eval_labels && d.rf_model.eval_labels.length > 0) {
+        const labels = d.rf_model.eval_labels;
+        const cm = d.rf_model.confusion_matrix || {};
+        const header = `<tr><th>True \\ Pred</th>${labels.map((l) => `<th>${l.slice(0, 4)}</th>`).join("")}</tr>`;
+        const rowsHtml = labels
+          .map((t) => {
+            const cells = labels
+              .map((p) => {
+                const cnt = (cm[t] && cm[t][p]) || 0;
+                const cls = t === p && cnt > 0 ? "cm-diag" : cnt > 0 ? "cm-err" : "";
+                return `<td class="${cls}">${cnt}</td>`;
+              })
+              .join("");
+            return `<tr><th>${t}</th>${cells}</tr>`;
+          })
+          .join("");
+        confusionWrapEl.innerHTML = `<table class="cm-table">${header}${rowsHtml}</table>`;
+        confusionWrapEl.classList.remove("hidden");
       }
     }
     if (rfProbsRowEl && d.rf_probs && Object.keys(d.rf_probs).length > 0) {
@@ -938,6 +1171,14 @@
     rssiValEl.textContent = `${d.rssi ?? "—"} dBm`;
     noiseValEl.textContent = `${d.noise_floor ?? "—"} dBm`;
 
+    if (domHzReadoutEl) {
+      domHzReadoutEl.textContent = `dom ${(d.dominant_hz || 0).toFixed(2)} Hz`;
+    }
+    if (diagHealthEl && d.diagnostics) {
+      const dg = d.diagnostics;
+      diagHealthEl.textContent = `Gaps ${dg.seq_gaps} · Jitter ${dg.max_jitter_ms}ms · AGC jumps ${dg.agc_jumps} · SC ${d.active_subcarriers ?? d.subcarriers}/${d.subcarriers}`;
+    }
+
     if (d.nodes && d.nodes.length > 0) {
       const aggRate = d.nodes.reduce((sum, n) => sum + (n.online ? n.rate_hz : 0), 0);
       rateValEl.textContent = `${aggRate.toFixed(1)} Hz`;
@@ -946,7 +1187,7 @@
           (n) => `
           <div class="node-row">
             <span><strong>RX${n.node_id}</strong> · ch ${n.channel}</span>
-            <span class="mono">${n.online ? "ONLINE" : "STALE"} · E ${(n.link_energy || 0).toFixed(2)}</span>
+            <span class="mono">${n.online ? "ONLINE" : "STALE"} · E ${(n.link_energy || 0).toFixed(2)} · loss ${(n.loss_pct || 0).toFixed(0)}%</span>
           </div>`
         )
         .join("");
@@ -966,10 +1207,19 @@
 
     if (d.replay && d.replay.active) {
       stopReplayBtn.classList.remove("hidden");
+      if (replayTransportEl) replayTransportEl.classList.remove("hidden");
+      if (replayScrubberEl && d.replay.total > 0) {
+        replayScrubberEl.max = String(d.replay.total - 1);
+        replayScrubberEl.value = String(d.replay.index);
+      }
+      if (replayFrameCounterEl) {
+        replayFrameCounterEl.textContent = `${d.replay.index}/${d.replay.total}`;
+      }
       replayMetaEl.textContent = `Replaying ${d.replay.file} (${d.replay.index}/${d.replay.total})`;
     } else {
       stopReplayBtn.classList.add("hidden");
-      replayMetaEl.textContent = "Record raw JSONL CSI sessions for replay or ML training";
+      if (replayTransportEl) replayTransportEl.classList.add("hidden");
+      replayMetaEl.textContent = "Record raw JSONL CSI sessions or stream from USB-tethered ESP32";
     }
 
     if (d.history_summary) {
@@ -989,6 +1239,15 @@
       if (allowlistSummaryEl && Array.isArray(d.security.cidrs)) {
         allowlistSummaryEl.textContent = `CIDRs: ${d.security.cidrs.join(", ")}`;
       }
+    }
+
+    if (d.integrations && webhookStatusEl) {
+      const mqttText = d.integrations.mqtt_connected
+        ? `MQTT on (${d.integrations.mqtt_published})`
+        : d.integrations.config && d.integrations.config.mqtt_enabled
+        ? d.integrations.mqtt_last_error || "MQTT off"
+        : "MQTT off";
+      webhookStatusEl.textContent = `Webhook ${d.integrations.last_status} · ${mqttText}`;
     }
 
     if (d.recording) {
@@ -1076,6 +1335,7 @@
     .catch(() => {})
     .finally(() => {
       loadRecordings();
+      scanSerialPorts();
       connectWebSocket();
     });
 })();

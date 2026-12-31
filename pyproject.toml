@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ruview"
+version = "0.5.0"
+description = "100% camera-free Wi-Fi CSI spatial intelligence, presence, breathing, and pure-RF activity sensing for ESP32-S3/C3"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "fastapi>=0.110.0",
+    "uvicorn[standard]>=0.27.0",
+]
+
+[project.optional-dependencies]
+serial = ["pyserial>=3.5"]
+mqtt = ["paho-mqtt>=1.6"]
+dev = ["pytest>=8.0"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["server"]

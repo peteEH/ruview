@@ -8,6 +8,13 @@ import math
 import time
 from typing import Deque, Dict, List, Optional, Tuple
 
+from .dsp_filters import (
+    ButterworthBandpass,
+    compute_doppler_spectrum,
+    hampel_filter_last,
+    normalize_agc,
+    valid_subcarrier_mask,
+)
 from .multi_target import MultiTargetTracker
 from .protocol import CSIFrame
 from .rf_classifier import RFActivityClassifier, extract_rf_features
@@ -97,24 +104,16 @@ def estimate_breathing_bpm(
     if fs < 4.0:
         return None, 0.0
 
-    # Detrend by subtracting a ~3-second moving mean
-    win = max(5, int(fs * 3.0))
-    detrended: List[float] = []
-    running = 0.0
-    for i in range(n):
-        running += samples[i]
-        if i >= win:
-            running -= samples[i - win]
-        count = min(i + 1, win)
-        detrended.append(samples[i] - running / count)
-
-    # Light low-pass smoothing (~0.35s) to suppress motion/noise above 1.5 Hz
-    smooth_w = max(1, int(fs * 0.25))
-    smoothed: List[float] = []
-    for i in range(n):
-        lo = max(0, i - smooth_w)
-        hi = min(n, i + smooth_w + 1)
-        smoothed.append(sum(detrended[lo:hi]) / (hi - lo))
+    # Subtract mean and run 4th-order Butterworth bandpass over [0.10, 0.55] Hz (6-33 BPM)
+    mean_v = sum(samples) / n
+    centered = [x - mean_v for x in samples]
+    bp = ButterworthBandpass(fs=fs, low_hz=max(0.08, min_bpm / 60.0), high_hz=min(0.60, max_bpm / 60.0))
+    smoothed = bp.filter_series(centered)
+    # Trim first ~1s transient if we have enough length
+    trim = min(int(fs * 0.8), len(smoothed) // 6)
+    if len(smoothed) - trim >= 32:
+        smoothed = smoothed[trim:]
+    n = len(smoothed)
 
     energy = sum(v * v for v in smoothed)
     if energy < 1e-6:
@@ -320,16 +319,48 @@ class HeuristicPoseEstimator:
 
 @dataclass
 class NodeStats:
+    """Isolated per-node link telemetry, diagnostics, and DSP state."""
+
     node_id: int
+    history_size: int = 240
     channel: int = 6
     rssi: int = -55
     noise_floor: int = -92
     packet_count: int = 0
     last_seen: float = 0.0
     subcarriers: int = 0
+    active_subcarriers: int = 0
     mac: str = "00:00:00:00:00:00"
     timestamps: Deque[float] = field(default_factory=lambda: deque(maxlen=40))
+
+    # Per-node real-hardware diagnostics
+    last_seq: Optional[int] = None
+    seq_gaps: int = 0
+    expected_subcarriers: Optional[int] = None
+    iq_mismatches: int = 0
+    agc_scale: float = 1.0
+    agc_jumps: int = 0
+    jitter_ms: float = 0.0
+    _prev_dt: Optional[float] = None
+
+    # Per-node isolated DSP buffers
+    baseline_amp: Optional[List[float]] = None
+    baseline_std: Optional[List[float]] = None
+    calibrating: bool = False
+    cal_target: int = 50
+    cal_buffer: List[List[float]] = field(default_factory=list)
+    prev_residual: Optional[List[float]] = None
+    raw_breath_series: Deque[float] = field(default_factory=lambda: deque(maxlen=240))
+    breath_series: Deque[float] = field(default_factory=lambda: deque(maxlen=240))
+    breath_times: Deque[float] = field(default_factory=lambda: deque(maxlen=240))
+
+    presence_ema: float = 0.0
+    motion_ema: float = 0.0
     link_energy: float = 0.0
+    breathing_bpm: Optional[float] = None
+    breathing_conf: float = 0.0
+    doppler_spectrum: List[float] = field(default_factory=lambda: [0.0] * 16)
+    dominant_hz: float = 0.0
 
     @property
     def rate_hz(self) -> float:
@@ -338,25 +369,59 @@ class NodeStats:
         dt = self.timestamps[-1] - self.timestamps[0]
         return round((len(self.timestamps) - 1) / dt, 1) if dt > 0.05 else 0.0
 
+    @property
+    def loss_pct(self) -> float:
+        total = self.packet_count + self.seq_gaps
+        if total <= 0:
+            return 0.0
+        return round((self.seq_gaps / total) * 100.0, 1)
+
+    def reset_calibration(self, num_frames: int) -> None:
+        self.calibrating = True
+        self.cal_target = max(10, num_frames)
+        self.cal_buffer.clear()
+
+    def update_calibration(self, amps: List[float]) -> bool:
+        """Append frame to calibration buffer. Returns True when calibration completes."""
+        if self.cal_buffer and len(amps) != len(self.cal_buffer[0]):
+            return False
+        self.cal_buffer.append(list(amps))
+        if len(self.cal_buffer) >= self.cal_target:
+            n_sub = len(self.cal_buffer[0])
+            count = len(self.cal_buffer)
+            means = [sum(row[k] for row in self.cal_buffer) / count for k in range(n_sub)]
+            stds = [
+                max(
+                    0.5,
+                    math.sqrt(sum((row[k] - means[k]) ** 2 for row in self.cal_buffer) / count),
+                )
+                for k in range(n_sub)
+            ]
+            self.baseline_amp = means
+            self.baseline_std = stds
+            self.calibrating = False
+            self.cal_buffer.clear()
+            return True
+        return False
+
 
 class CSIPipeline:
-    """Stateful real-time DSP pipeline turning raw CSIFrame packets into telemetry snapshots."""
+    """Real-time multi-node Wi-Fi CSI DSP pipeline with per-node state isolation and fusion."""
 
-    def __init__(self, history_size: int = 240, presence_threshold: float = 0.30) -> None:
+    def __init__(
+        self,
+        history_size: int = 240,
+        presence_threshold: float = 0.30,
+        agc_enabled: bool = True,
+        mask_null_subcarriers: bool = True,
+    ) -> None:
         self.history_size = history_size
         self.presence_threshold = presence_threshold
+        self.agc_enabled = agc_enabled
+        self.mask_null_subcarriers = mask_null_subcarriers
 
-        self.baseline_amp: Optional[List[float]] = None
-        self.baseline_std: Optional[List[float]] = None
         self._calibrating = False
-        self._cal_buffer: List[List[float]] = []
-        self._cal_target = 60
-
-        self._prev_residual: Optional[List[float]] = None
-        self._breath_series: Deque[float] = deque(maxlen=history_size)
-        self._breath_times: Deque[float] = deque(maxlen=history_size)
-        self._motion_ema = 0.0
-        self._presence_ema = 0.0
+        self._cal_target = 50
         self._nodes: Dict[int, NodeStats] = {}
         self.pose_estimator = HeuristicPoseEstimator()
         self.rf_classifier = RFActivityClassifier()
@@ -367,6 +432,16 @@ class CSIPipeline:
         self._prev_pose: Optional[str] = None
         self.events: Deque[dict] = deque(maxlen=25)
         self.last_telemetry: Optional[dict] = None
+
+    @property
+    def baseline_amp(self) -> Optional[List[float]]:
+        primary = self._nodes.get(1) or (next(iter(self._nodes.values()), None))
+        return primary.baseline_amp if primary else None
+
+    @property
+    def baseline_std(self) -> Optional[List[float]]:
+        primary = self._nodes.get(1) or (next(iter(self._nodes.values()), None))
+        return primary.baseline_std if primary else None
 
     def _log_event(self, kind: str, message: str, ts: float, severity: str = "info") -> None:
         ev = {
@@ -386,41 +461,29 @@ class CSIPipeline:
     def start_calibration(self, num_frames: int = 50) -> None:
         self._calibrating = True
         self._cal_target = max(10, num_frames)
-        self._cal_buffer.clear()
-        self._log_event("calibration", f"Baseline calibration started ({self._cal_target} frames)", time.time())
+        for nd in self._nodes.values():
+            nd.reset_calibration(self._cal_target)
+        self._log_event(
+            "calibration",
+            f"Per-node baseline calibration started ({self._cal_target} frames/node)",
+            time.time(),
+        )
 
     @property
     def calibration_progress(self) -> float:
         if not self._calibrating:
-            return 1.0 if self.baseline_amp is not None else 0.0
-        return round(len(self._cal_buffer) / max(1, self._cal_target), 2)
+            return 1.0 if any(nd.baseline_amp is not None for nd in self._nodes.values()) else 0.0
+        if not self._nodes:
+            return 0.0
+        progs = [
+            1.0 if not nd.calibrating else len(nd.cal_buffer) / max(1, nd.cal_target)
+            for nd in self._nodes.values()
+        ]
+        return round(sum(progs) / len(progs), 2)
 
     @property
     def is_calibrating(self) -> bool:
         return self._calibrating
-
-    def _update_calibration(self, amps: List[float], ts: float) -> None:
-        if self._cal_buffer and len(amps) != len(self._cal_buffer[0]):
-            return
-        self._cal_buffer.append(list(amps))
-        if len(self._cal_buffer) >= self._cal_target:
-            n_sub = len(self._cal_buffer[0])
-            count = len(self._cal_buffer)
-            means = [sum(row[k] for row in self._cal_buffer) / count for k in range(n_sub)]
-            stds = [
-                max(
-                    0.5,
-                    math.sqrt(
-                        sum((row[k] - means[k]) ** 2 for row in self._cal_buffer) / count
-                    ),
-                )
-                for k in range(n_sub)
-            ]
-            self.baseline_amp = means
-            self.baseline_std = stds
-            self._calibrating = False
-            self._cal_buffer.clear()
-            self._log_event("calibration", "Empty-room baseline calibrated", ts, "ok")
 
     def process_frame(
         self,
@@ -429,15 +492,43 @@ class CSIPipeline:
         layout: Optional[dict] = None,
     ) -> dict:
         now = frame.received_at
-        amps, raw_phases = frame.amplitudes_and_phases()
+        raw_amps, raw_phases = frame.amplitudes_and_phases()
         san_phases = sanitize_phase(raw_phases)
-        n_sub = len(amps)
+        n_sub = len(raw_amps)
 
-        # Track per-node link statistics
+        # Look up or create isolated per-node DSP state
         node = self._nodes.get(frame.node_id)
         if node is None:
-            node = NodeStats(node_id=frame.node_id)
+            node = NodeStats(node_id=frame.node_id, history_size=self.history_size)
+            node.raw_breath_series = deque(maxlen=self.history_size)
+            node.breath_series = deque(maxlen=self.history_size)
+            node.breath_times = deque(maxlen=self.history_size)
+            if self._calibrating:
+                node.reset_calibration(self._cal_target)
             self._nodes[frame.node_id] = node
+
+        # Track packet timing jitter & sequence gaps
+        if node.timestamps:
+            dt = max(0.0, now - node.timestamps[-1])
+            if node._prev_dt is not None:
+                diff_ms = abs(dt - node._prev_dt) * 1000.0
+                node.jitter_ms = round(0.8 * node.jitter_ms + 0.2 * diff_ms, 1)
+            node._prev_dt = dt
+        if node.last_seq is not None and frame.seq > node.last_seq + 1:
+            gap = frame.seq - node.last_seq - 1
+            if gap < 500:  # ignore wraparound / reboot jumps
+                node.seq_gaps += gap
+        node.last_seq = frame.seq
+
+        # Detect subcarrier count changes (e.g. mixed 11b/g and 11n frames)
+        if node.expected_subcarriers is None:
+            node.expected_subcarriers = n_sub
+        elif n_sub != node.expected_subcarriers:
+            node.iq_mismatches += 1
+            node.expected_subcarriers = n_sub
+            node.baseline_amp = None
+            node.prev_residual = None
+
         node.channel = frame.channel
         node.rssi = frame.rssi
         node.noise_floor = frame.noise_floor
@@ -447,64 +538,108 @@ class CSIPipeline:
         node.mac = frame.mac
         node.timestamps.append(now)
 
-        # Auto-seed baseline lazily if never calibrated
-        if self.baseline_amp is None or len(self.baseline_amp) != n_sub:
-            self.baseline_amp = list(amps)
-            self.baseline_std = [1.0] * n_sub
+        # Optional per-packet AGC normalization
+        if self.agc_enabled:
+            proc_amps, scale = normalize_agc(raw_amps, target_mean=20.0)
+            if node.packet_count > 2 and abs(scale - node.agc_scale) / max(0.05, node.agc_scale) > 0.30:
+                node.agc_jumps += 1
+            node.agc_scale = scale
+        else:
+            proc_amps = list(raw_amps)
+            node.agc_scale = 1.0
 
-        if self._calibrating:
-            self._update_calibration(amps, now)
+        # Active subcarrier mask (drops outer guard & DC bins on DSP math)
+        active_idx = valid_subcarrier_mask(n_sub) if self.mask_null_subcarriers else list(range(n_sub))
+        node.active_subcarriers = len(active_idx)
 
-        baseline = self.baseline_amp
-        stds = self.baseline_std or [1.0] * n_sub
+        # Per-node baseline seeding & calibration
+        if node.baseline_amp is None or len(node.baseline_amp) != n_sub:
+            node.baseline_amp = list(proc_amps)
+            node.baseline_std = [1.0] * n_sub
 
-        # Residual amplitude & normalized disturbance (z-score magnitude)
-        residual = [amps[k] - baseline[k] for k in range(n_sub)]
-        z_scores = [abs(residual[k]) / max(0.5, stds[k]) for k in range(n_sub)]
-        mean_z = sum(z_scores) / max(1, n_sub)
+        if node.calibrating:
+            done = node.update_calibration(proc_amps)
+            if done:
+                all_done = all(not nd.calibrating for nd in self._nodes.values())
+                if all_done and self._calibrating:
+                    self._calibrating = False
+                    self._log_event(
+                        "calibration",
+                        f"Baseline calibrated across {len(self._nodes)} node(s)",
+                        now,
+                        "ok",
+                    )
 
-        # Instantaneous motion energy from frame-to-frame residual delta
-        if self._prev_residual is not None and len(self._prev_residual) == n_sub:
+        baseline = node.baseline_amp
+        stds = node.baseline_std or [1.0] * n_sub
+
+        # Residual computed strictly against THIS node's own baseline
+        residual = [proc_amps[k] - baseline[k] for k in range(n_sub)]
+        z_scores = [abs(residual[k]) / max(0.5, stds[k]) for k in active_idx]
+        mean_z = sum(z_scores) / max(1, len(z_scores))
+
+        # Per-node frame-to-frame residual delta (never compares different RX nodes!)
+        if node.prev_residual is not None and len(node.prev_residual) == n_sub:
             delta_rms = math.sqrt(
-                sum((residual[k] - self._prev_residual[k]) ** 2 for k in range(n_sub)) / max(1, n_sub)
+                sum((residual[k] - node.prev_residual[k]) ** 2 for k in active_idx)
+                / max(1, len(active_idx))
             )
         else:
             delta_rms = 0.0
-        self._prev_residual = residual
+        node.prev_residual = residual
 
-        # Map physical metrics smoothly to [0..1]
-        raw_presence = max(0.0, min(1.0, (mean_z - 0.55) / 3.2))
-        raw_motion = max(0.0, min(1.0, delta_rms / 5.5))
+        # Map physical metrics smoothly to [0..1] (AGC-normalized residuals use tighter sensitivity)
+        z_scale = 2.4 if self.agc_enabled else 3.2
+        m_scale = 4.2 if self.agc_enabled else 5.5
+        raw_presence = max(0.0, min(1.0, (mean_z - 0.55) / z_scale))
+        raw_motion = max(0.0, min(1.0, delta_rms / m_scale))
+
         node.link_energy = round(0.75 * node.link_energy + 0.25 * raw_presence, 3)
+        node.presence_ema = 0.82 * node.presence_ema + 0.18 * raw_presence
+        node.motion_ema = 0.78 * node.motion_ema + 0.22 * raw_motion
 
-        self._presence_ema = 0.85 * self._presence_ema + 0.15 * raw_presence
-        self._motion_ema = 0.80 * self._motion_ema + 0.20 * raw_motion
+        # Per-node breathing signal extraction from active center subcarriers + Hampel outlier filter
+        if active_idx:
+            c_lo = len(active_idx) // 5
+            c_hi = max(c_lo + 1, (4 * len(active_idx)) // 5)
+            breath_idx = active_idx[c_lo:c_hi]
+        else:
+            breath_idx = list(range(n_sub))
+        raw_b = sum(residual[k] for k in breath_idx) / max(1, len(breath_idx))
+        node.raw_breath_series.append(raw_b)
+        cleaned_b = hampel_filter_last(list(node.raw_breath_series), window=7, n_sigma=3.0)
+        node.breath_series.append(cleaned_b)
+        node.breath_times.append(now)
 
-        # Breathing signal extraction from center subcarriers (most sensitive to chest motion)
-        lo = n_sub // 5
-        hi = max(lo + 1, (4 * n_sub) // 5)
-        breath_sample = sum(residual[lo:hi]) / (hi - lo)
-        self._breath_series.append(breath_sample)
-        self._breath_times.append(now)
-
-        # Compute BPM roughly on every frame using autocorrelation
-        bpm, bpm_conf = estimate_breathing_bpm(
-            list(self._breath_series), list(self._breath_times)
+        # Butterworth bandpass autocorrelation breathing BPM & DFT Doppler spectrum per node
+        n_bpm, n_conf = estimate_breathing_bpm(list(node.breath_series), list(node.breath_times))
+        node.breathing_bpm = n_bpm
+        node.breathing_conf = n_conf
+        node.doppler_spectrum, node.dominant_hz = compute_doppler_spectrum(
+            list(node.breath_series), list(node.breath_times), n_bins=16, max_hz=5.0
         )
-        # Normalize latest respiratory wave value for display
-        recent_b = list(self._breath_series)[-30:]
-        b_mean = sum(recent_b) / len(recent_b)
-        b_norm = max(-1.5, min(1.5, (breath_sample - b_mean) * 0.45))
 
-        present = self._presence_ema >= self.presence_threshold or self._motion_ema >= 0.22
-        if not present:
-            bpm = None
-            bpm_conf = 0.0
+        # Multi-node fusion across online nodes (< 5s age)
+        online_nodes = [nd for nd in self._nodes.values() if (now - nd.last_seen) < 5.0]
+        if not online_nodes:
+            online_nodes = [node]
+
+        fused_presence = max(nd.presence_ema for nd in online_nodes)
+        fused_motion = max(nd.motion_ema for nd in online_nodes)
+        present = fused_presence >= self.presence_threshold or fused_motion >= 0.22
+
+        # Pick highest-confidence respiratory estimate across online nodes
+        best_breath_node = max(online_nodes, key=lambda nd: nd.breathing_conf)
+        bpm = best_breath_node.breathing_bpm if present else None
+        bpm_conf = best_breath_node.breathing_conf if present else 0.0
+
+        # Normalize latest respiratory wave value for display
+        recent_b = list(node.breath_series)[-30:]
+        b_mean = sum(recent_b) / len(recent_b)
+        b_norm = max(-1.5, min(1.5, (cleaned_b - b_mean) * 0.55))
 
         # Multi-node weighted link localization when >=2 active nodes exist
-        link_energies = {
-            nd.node_id: nd.link_energy for nd in self._nodes.values() if (now - nd.last_seen) < 5.0
-        }
+        link_energies = {nd.node_id: nd.link_energy for nd in online_nodes}
         fused_pos = None
         if layout is not None and len(link_energies) >= 2 and present:
             fused_pos = estimate_position_from_links(layout, link_energies)
@@ -523,13 +658,14 @@ class CSIPipeline:
             primary_pos=fused_pos,
         )
 
-        # Pure-RF feature vector & optional trained classifier prediction
+        # Pure-RF feature vector with real DFT Doppler band energies
         rf_features = extract_rf_features(
-            residual=residual,
-            san_phase=san_phases,
+            residual=[residual[k] for k in active_idx],
+            san_phase=[san_phases[k] for k in active_idx],
             delta_rms=delta_rms,
-            recent_breath_series=list(self._breath_series),
+            recent_breath_series=list(node.breath_series),
             rssi=frame.rssi,
+            recent_timestamps=list(node.breath_times),
         )
         rf_probs: Dict[str, float] = {}
         pose_source = self.pose_estimator.source_name
@@ -544,10 +680,10 @@ class CSIPipeline:
 
         pose, pose_conf, keypoints = self.pose_estimator.estimate(
             present=present,
-            presence_score=self._presence_ema,
-            motion_index=self._motion_ema,
+            presence_score=fused_presence,
+            motion_index=fused_motion,
             breath_wave=b_norm,
-            subcarrier_profile=[abs(r) for r in residual],
+            subcarrier_profile=[abs(residual[k]) for k in active_idx],
             hint_pose=effective_hint,
             target_pos=fused_pos,
         )
@@ -564,17 +700,27 @@ class CSIPipeline:
             if pose == "lying":
                 self._log_event("fall", "Pose changed to LYING — possible fall", now, "alert")
             else:
-                self._log_event("pose", f"Activity changed: {self._prev_pose} → {pose}", now, "info")
+                self._log_event(
+                    "pose", f"Activity changed: {self._prev_pose} → {pose}", now, "info"
+                )
         self._prev_pose = pose
 
         alert = None
         if present and pose == "lying":
             alert = {"kind": "possible_fall", "message": "Lying posture detected — verify safety"}
 
-        # Node summary
+        # Node summary & aggregate real-hardware diagnostics
         nodes_out = []
+        total_gaps = 0
+        total_mismatches = 0
+        total_agc_jumps = 0
+        max_jitter = 0.0
         for nd in sorted(self._nodes.values(), key=lambda x: x.node_id):
             age = round(now - nd.last_seen, 2)
+            total_gaps += nd.seq_gaps
+            total_mismatches += nd.iq_mismatches
+            total_agc_jumps += nd.agc_jumps
+            max_jitter = max(max_jitter, nd.jitter_ms)
             nodes_out.append(
                 {
                     "node_id": nd.node_id,
@@ -584,12 +730,29 @@ class CSIPipeline:
                     "noise_floor": nd.noise_floor,
                     "rate_hz": nd.rate_hz,
                     "subcarriers": nd.subcarriers,
+                    "active_subcarriers": nd.active_subcarriers,
                     "packets": nd.packet_count,
+                    "seq_gaps": nd.seq_gaps,
+                    "loss_pct": nd.loss_pct,
+                    "jitter_ms": nd.jitter_ms,
+                    "iq_mismatches": nd.iq_mismatches,
+                    "agc_scale": nd.agc_scale,
+                    "agc_jumps": nd.agc_jumps,
                     "link_energy": nd.link_energy,
                     "age_s": age,
                     "online": age < 5.0,
                 }
             )
+
+        diagnostics = {
+            "agc_enabled": self.agc_enabled,
+            "mask_null_subcarriers": self.mask_null_subcarriers,
+            "seq_gaps": total_gaps,
+            "iq_mismatches": total_mismatches,
+            "agc_jumps": total_agc_jumps,
+            "max_jitter_ms": round(max_jitter, 1),
+            "dominant_hz": node.dominant_hz,
+        }
 
         telemetry = {
             "ts": round(now, 3),
@@ -598,13 +761,16 @@ class CSIPipeline:
             "rssi": frame.rssi,
             "noise_floor": frame.noise_floor,
             "subcarriers": n_sub,
+            "active_subcarriers": len(active_idx),
             "present": present,
-            "presence_score": round(self._presence_ema, 3),
+            "presence_score": round(fused_presence, 3),
             "presence_threshold": self.presence_threshold,
-            "motion_index": round(self._motion_ema, 3),
+            "motion_index": round(fused_motion, 3),
             "breathing_bpm": bpm,
             "breathing_conf": bpm_conf,
             "breathing_wave": round(b_norm, 3),
+            "doppler_spectrum": node.doppler_spectrum,
+            "dominant_hz": node.dominant_hz,
             "pose": pose,
             "pose_conf": pose_conf,
             "pose_source": pose_source,
@@ -617,15 +783,17 @@ class CSIPipeline:
             "rf_probs": rf_probs,
             "rf_model_trained": self.rf_classifier.trained,
             "link_energies": link_energies,
-            "amplitude": [round(a, 2) for a in amps],
+            "amplitude": [round(a, 2) for a in proc_amps],
             "baseline": [round(b, 2) for b in baseline],
             "residual": [round(r, 2) for r in residual],
             "phase": [round(p, 3) for p in san_phases],
             "calibrating": self._calibrating,
             "cal_progress": self.calibration_progress,
+            "diagnostics": diagnostics,
             "alert": alert,
             "events": list(self.events)[:10],
             "nodes": nodes_out,
         }
         self.last_telemetry = telemetry
         return telemetry
+

@@ -83,13 +83,17 @@
           <p class="panel-meta">Drag TX/RX nodes to match room geometry · weighted link fusion &amp; rough COCO-17 pose</p>
         </div>
         <div class="panel-actions">
+          <label class="toggle-check" for="pose-toggle">
+            <input type="checkbox" id="pose-toggle" checked>
+            <span>Pose overlay</span>
+          </label>
           <label class="toggle-check" for="heatmap-toggle">
             <input type="checkbox" id="heatmap-toggle" checked>
             <span>Zone heatmap</span>
           </label>
           <label class="toggle-check" for="wall-toggle">
             <input type="checkbox" id="wall-toggle" checked>
-            <span>Wall attenuation</span>
+            <span>Wall</span>
           </label>
           <output id="pose-readout" class="pose-output" aria-live="polite">INITIALIZING</output>
         </div>
@@ -215,7 +219,29 @@
       </div>
     </section>
 
-    <!-- Phase 2: Event Timeline & Recordings/Replay -->
+    <!-- Phase 5: Doppler Spectrum & Hardware DSP Diagnostics -->
+    <section class="panel doppler-panel" aria-labelledby="doppler-heading">
+      <div class="panel-header compact">
+        <h2 id="doppler-heading" class="panel-title">Doppler Spectrum &amp; DSP Health</h2>
+        <span class="panel-meta mono" id="dom-hz-readout">dom 0.00 Hz</span>
+      </div>
+      <div class="canvas-wrap wave-canvas-wrap">
+        <canvas id="doppler-canvas" role="img" aria-label="Hann-windowed DFT Doppler energy spectrum from 0.1 to 5 Hz"></canvas>
+      </div>
+      <div class="diag-bar">
+        <label class="toggle-check" for="agc-toggle">
+          <input type="checkbox" id="agc-toggle" checked>
+          <span>AGC Norm</span>
+        </label>
+        <label class="toggle-check" for="mask-toggle">
+          <input type="checkbox" id="mask-toggle" checked>
+          <span>DC/Guard Mask</span>
+        </label>
+        <span class="mono diag-stat" id="diag-health">Gaps 0 · Jitter 0ms · SC 50/56</span>
+      </div>
+    </section>
+
+    <!-- Phase 2: Event Timeline & Recordings/Replay + Serial Bar -->
     <section class="panel events-panel" aria-labelledby="events-heading">
       <div class="panel-header compact">
         <h2 id="events-heading" class="panel-title">Event Timeline</h2>
@@ -229,25 +255,54 @@
     <section class="panel replay-panel" aria-labelledby="replay-heading">
       <div class="panel-header compact">
         <div>
-          <h2 id="replay-heading" class="panel-title">Captures &amp; Replay</h2>
-          <p class="panel-meta" id="replay-meta">Record raw JSONL CSI sessions for replay or ML training</p>
+          <h2 id="replay-heading" class="panel-title">Captures, Replay &amp; USB Serial</h2>
+          <p class="panel-meta" id="replay-meta">Record raw JSONL CSI sessions or stream from USB-tethered ESP32</p>
         </div>
         <div class="panel-actions">
           <button type="button" id="refresh-recordings-btn" class="btn btn-ghost btn-sm">Refresh</button>
           <button type="button" id="stop-replay-btn" class="btn btn-secondary btn-sm hidden">Stop Replay</button>
         </div>
       </div>
+
+      <!-- Replay Transport Bar -->
+      <div id="replay-transport" class="transport-bar hidden">
+        <button type="button" id="replay-pause-btn" class="btn btn-secondary btn-sm">Pause</button>
+        <select id="replay-speed-select" class="select-input btn-sm" aria-label="Replay speed">
+          <option value="0.5">0.5×</option>
+          <option value="1" selected>1×</option>
+          <option value="2">2×</option>
+          <option value="4">4×</option>
+        </select>
+        <input type="range" id="replay-scrubber" min="0" max="100" value="0" aria-label="Replay frame scrubber">
+        <span id="replay-frame-counter" class="mono rec-size">0/0</span>
+      </div>
+
+      <!-- USB Serial Connect Row -->
+      <div class="ops-row serial-row">
+        <label for="serial-port-select" class="control-label">Serial</label>
+        <select id="serial-port-select" class="select-input ops-input">
+          <option value="">No port selected</option>
+        </select>
+        <select id="serial-baud-select" class="select-input" aria-label="Serial baudrate">
+          <option value="921600" selected>921600</option>
+          <option value="115200">115200</option>
+        </select>
+        <button type="button" id="serial-refresh-btn" class="btn btn-ghost btn-sm">Scan</button>
+        <button type="button" id="serial-connect-btn" class="btn btn-secondary btn-sm">Connect</button>
+        <span id="serial-status" class="mono rec-size"></span>
+      </div>
+
       <div id="recordings-list" class="recordings-list">
         <p class="event-empty">No saved recordings yet. Click <strong>Record</strong> above to capture CSI frames.</p>
       </div>
     </section>
 
-    <!-- Phase 3: Pure-RF Guided Labeling & Classifier Training (Zero Cameras) -->
+    <!-- Phase 3/5: Pure-RF Guided Labeling, Sequence Wizard & Honest Evaluation -->
     <section class="panel training-panel" aria-labelledby="training-heading">
       <div class="panel-header compact">
         <div>
           <h2 id="training-heading" class="panel-title">Pure-RF Classifier Training (No Camera)</h2>
-          <p class="panel-meta">Capture timer-labeled RF windows &amp; train the lightweight Gaussian Naive Bayes model</p>
+          <p class="panel-meta">Timer-labeled RF windows, multi-step sequence wizard &amp; temporal holdout CV</p>
         </div>
         <output id="model-badge" class="status-tag mono" aria-live="polite">UNTRAINED</output>
       </div>
@@ -275,7 +330,9 @@
           </select>
         </div>
 
+        <input id="session-notes" type="text" class="select-input notes-input" placeholder="Session note (e.g. room, S3, antenna)">
         <button type="button" id="guided-btn" class="btn btn-secondary">Guided Capture</button>
+        <button type="button" id="sequence-btn" class="btn btn-secondary">Run 5-Step Wizard</button>
         <button type="button" id="train-rf-btn" class="btn btn-secondary">Train RF Model</button>
         <span id="guided-status" class="mono training-status" aria-live="polite"></span>
       </div>
@@ -283,6 +340,7 @@
       <div id="rf-probs-row" class="rf-probs-row" aria-label="Live pure-RF class probabilities">
         <span class="event-empty">Click <strong>Train RF Model</strong> to fit from labeled captures (or auto-bootstrap in simulator mode).</span>
       </div>
+      <div id="confusion-wrap" class="confusion-wrap hidden" aria-label="Holdout validation confusion matrix"></div>
     </section>
 
     <!-- Phase 4: Longitudinal Trends (SQLite) -->
@@ -317,24 +375,42 @@
       </div>
     </section>
 
-    <!-- Phase 4: Automation & UDP Security -->
+    <!-- Phase 4/5: Automation, MQTT & UDP Security Editor -->
     <section class="panel ops-panel" aria-labelledby="ops-heading">
       <div class="panel-header compact">
         <div>
-          <h2 id="ops-heading" class="panel-title">Integrations &amp; UDP Security</h2>
-          <p class="panel-meta">Home Assistant MQTT discovery, webhooks &amp; :5005 CIDR allowlist</p>
+          <h2 id="ops-heading" class="panel-title">Integrations, MQTT &amp; UDP Security</h2>
+          <p class="panel-meta">Home Assistant MQTT discovery, webhook alerts &amp; :5005 CIDR allowlist</p>
         </div>
         <span id="security-badge" class="status-tag mono">ALLOWLIST ACTIVE</span>
       </div>
+
       <div class="ops-row">
         <label for="webhook-url" class="control-label">Webhook</label>
         <input id="webhook-url" type="url" class="select-input ops-input" placeholder="http://homeassistant.local:8123/api/webhook/ruview">
+        <label class="toggle-check" for="wh-fall"><input type="checkbox" id="wh-fall" checked><span>fall</span></label>
+        <label class="toggle-check" for="wh-presence"><input type="checkbox" id="wh-presence" checked><span>presence</span></label>
         <button type="button" id="webhook-save-btn" class="btn btn-secondary btn-sm">Save</button>
+        <button type="button" id="webhook-test-btn" class="btn btn-ghost btn-sm">Test</button>
+      </div>
+
+      <div class="ops-row">
+        <label for="mqtt-host" class="control-label">MQTT</label>
+        <input id="mqtt-host" type="text" class="select-input ops-input" placeholder="Broker host (e.g. 192.168.1.10)">
+        <input id="mqtt-prefix" type="text" class="select-input" value="ruview/living_room" aria-label="MQTT topic prefix">
+        <button type="button" id="mqtt-save-btn" class="btn btn-secondary btn-sm">Connect MQTT</button>
         <button type="button" id="ha-export-btn" class="btn btn-ghost btn-sm">HA MQTT JSON</button>
       </div>
+
+      <div class="ops-row">
+        <label for="allowlist-input" class="control-label">CIDRs</label>
+        <input id="allowlist-input" type="text" class="select-input ops-input mono" value="127.0.0.0/8, 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16">
+        <button type="button" id="allowlist-save-btn" class="btn btn-secondary btn-sm">Update Allowlist</button>
+      </div>
+
       <div class="ops-meta mono">
-        <span id="allowlist-summary">CIDRs: 127.0.0.0/8, 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16</span>
-        <span id="webhook-status">Webhook idle</span>
+        <span id="allowlist-summary">CIDRs active</span>
+        <span id="webhook-status">Webhook idle · MQTT off</span>
       </div>
     </section>
   </main>

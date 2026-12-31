@@ -771,6 +771,87 @@ canvas {
   color: var(--muted);
 }
 
+/* Phase 5: Doppler Panel, DSP Diagnostics, Replay Transport, Confusion Matrix */
+.doppler-panel {
+  grid-column: span 3;
+}
+
+.diag-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px 18px;
+  font-size: 12px;
+}
+
+.diag-stat {
+  margin-left: auto;
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.transport-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: var(--surface-elevated);
+  border: 1px solid var(--border);
+}
+
+.transport-bar input[type="range"] {
+  flex: 1;
+  min-width: 120px;
+}
+
+.serial-row {
+  padding-top: 2px;
+}
+
+.notes-input {
+  min-width: 190px;
+  flex: 1;
+  max-width: 280px;
+}
+
+.confusion-wrap {
+  overflow-x: auto;
+  padding-top: 4px;
+}
+
+.cm-table {
+  border-collapse: collapse;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  width: auto;
+}
+
+.cm-table th,
+.cm-table td {
+  border: 1px solid var(--border);
+  padding: 4px 8px;
+  text-align: center;
+}
+
+.cm-table th {
+  color: var(--muted);
+  font-weight: 500;
+  background: var(--surface-elevated);
+}
+
+.cm-diag {
+  background: rgba(52, 211, 153, 0.16);
+  color: var(--signal-ok);
+  font-weight: 600;
+}
+
+.cm-err {
+  background: rgba(251, 113, 133, 0.14);
+  color: var(--signal-alert);
+}
+
 /* Footer */
 .footer-note {
   display: flex;
@@ -795,6 +876,7 @@ canvas {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
   .spatial-panel,
+  .doppler-panel,
   .replay-panel,
   .training-panel,
   .ops-panel {
@@ -818,6 +900,7 @@ canvas {
     padding: 12px;
   }
   .spatial-panel,
+  .doppler-panel,
   .telemetry-rail,
   .signal-panel,
   .events-panel,
@@ -829,6 +912,9 @@ canvas {
   }
   .quad-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .diag-stat {
+    margin-left: 0;
   }
   .telemetry-rail {
     display: flex;

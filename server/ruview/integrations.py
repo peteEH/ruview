@@ -92,6 +92,11 @@ class IntegrationManager:
         self._last_sent: Dict[str, float] = {}
         self.webhooks_sent: int = 0
         self.last_status: str = "idle"
+        self._mqtt_client = None
+        self.mqtt_connected: bool = False
+        self.mqtt_published: int = 0
+        self.mqtt_last_error: Optional[str] = None
+        self._last_mqtt_ts: float = 0.0
         self.load()
 
     def load(self) -> dict:
@@ -111,7 +116,85 @@ class IntegrationManager:
                 self.config[k] = v
         self.config_path.parent.mkdir(parents=True, exist_ok=True)
         self.config_path.write_text(json.dumps(self.config, indent=2), encoding="utf-8")
+        if self.config.get("mqtt_enabled") and self.config.get("mqtt_host"):
+            self.start_mqtt()
+        else:
+            self.stop_mqtt()
         return dict(self.config)
+
+    def start_mqtt(self) -> bool:
+        self.stop_mqtt()
+        if not _has_paho_mqtt():
+            self.mqtt_last_error = "paho-mqtt not installed (pip install paho-mqtt)"
+            return False
+        host = str(self.config.get("mqtt_host", "")).strip()
+        if not host:
+            return False
+        port = int(self.config.get("mqtt_port", 1883))
+        prefix = str(self.config.get("mqtt_topic_prefix", "ruview/living_room")).strip("/")
+        try:
+            import paho.mqtt.client as mqtt  # type: ignore
+
+            client = mqtt.Client()
+
+            def _on_connect(cl, _ud, _flags, rc):
+                self.mqtt_connected = rc == 0
+                if rc == 0:
+                    self.mqtt_last_error = None
+                    disc = build_home_assistant_discovery(prefix)
+                    for ent in disc["entities"]:
+                        cl.publish(ent["topic"], json.dumps(ent["payload"]), retain=True)
+                else:
+                    self.mqtt_last_error = f"MQTT connect rc={rc}"
+
+            def _on_disconnect(_cl, _ud, _rc):
+                self.mqtt_connected = False
+
+            client.on_connect = _on_connect
+            client.on_disconnect = _on_disconnect
+            client.connect_async(host, port=port, keepalive=60)
+            client.loop_start()
+            self._mqtt_client = client
+            return True
+        except Exception as exc:
+            self.mqtt_last_error = str(exc)
+            return False
+
+    def stop_mqtt(self) -> None:
+        if self._mqtt_client is not None:
+            try:
+                self._mqtt_client.loop_stop()
+                self._mqtt_client.disconnect()
+            except Exception:
+                pass
+            self._mqtt_client = None
+        self.mqtt_connected = False
+
+    def publish_state(self, telemetry: dict) -> bool:
+        if not self._mqtt_client or not self.mqtt_connected:
+            return False
+        now = time.time()
+        if (now - self._last_mqtt_ts) < 2.0:
+            return False
+        self._last_mqtt_ts = now
+        prefix = str(self.config.get("mqtt_topic_prefix", "ruview/living_room")).strip("/")
+        state_payload = {
+            "present": bool(telemetry.get("present")),
+            "presence_score": telemetry.get("presence_score", 0.0),
+            "motion_index": telemetry.get("motion_index", 0.0),
+            "breathing_bpm": telemetry.get("breathing_bpm"),
+            "pose": telemetry.get("pose", "empty"),
+            "active_zone": telemetry.get("active_zone", "Clear"),
+            "targets": len(telemetry.get("targets") or []),
+            "ts": telemetry.get("ts"),
+        }
+        try:
+            self._mqtt_client.publish(f"{prefix}/state", json.dumps(state_payload))
+            self.mqtt_published += 1
+            return True
+        except Exception as exc:
+            self.mqtt_last_error = str(exc)
+            return False
 
     def dispatch_event(self, event: dict, force: bool = False) -> bool:
         if not force and not self.config.get("webhook_enabled"):
@@ -154,6 +237,9 @@ class IntegrationManager:
             "webhooks_sent": self.webhooks_sent,
             "last_status": self.last_status,
             "mqtt_library_installed": _has_paho_mqtt(),
+            "mqtt_connected": self.mqtt_connected,
+            "mqtt_published": self.mqtt_published,
+            "mqtt_last_error": self.mqtt_last_error,
         }
 
 

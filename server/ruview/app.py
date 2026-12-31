@@ -143,23 +143,28 @@ class RuViewRuntime:
         self.recording_path: Optional[str] = None
         self.recording_frames = 0
 
-        # Guided pure-RF labeling state
+        # Guided pure-RF labeling state (single or multi-step sequence wizard)
         self.guided_label: Optional[str] = None
         self.guided_end_ts: float = 0.0
+        self.guided_queue: List[tuple[str, float]] = []
+        self.guided_notes: str = ""
         self.pipeline.rf_classifier.load(MODEL_PATH)
 
-        # Phase 4: SQLite history, webhook/HA integrations, UDP CIDR allowlist
+        # Phase 4/5: SQLite history, webhook/HA MQTT integrations, UDP CIDR allowlist
         self.history = HistoryStore(HISTORY_DB_PATH, sample_interval_s=1.5)
         self.integrations = IntegrationManager(INTEGRATIONS_PATH)
         self.allowlist = UDPAllowlist()
         self.pipeline.on_event = self._on_pipeline_event
 
-        # Replay state
+        # Replay & UI broadcast throttling state
         self.replay_file: Optional[str] = None
         self.replay_records: List[dict] = []
         self.replay_index: int = 0
         self.replay_speed: float = 1.0
         self.replay_loop: bool = True
+        self.replay_paused: bool = False
+        self.ui_max_hz: float = 16.0
+        self._last_broadcast_ts: float = 0.0
 
         self.started_at = time.time()
 
@@ -173,14 +178,22 @@ class RuViewRuntime:
         self._loop.call_soon_threadsafe(self._enqueue_external_frame, frame)
 
     def seed_baseline(self) -> None:
-        """Warm up empty-room baseline in simulator mode so initial telemetry is calibrated."""
+        """Warm up empty-room baselines for all sim nodes so initial telemetry is calibrated."""
         prev_scenario = self.simulator.scenario
         self.simulator.set_scenario("empty")
         t0 = time.time() - 3.0
-        self.pipeline.start_calibration(40)
-        for i in range(40):
-            frame = self.simulator.next_frame(node_id=1, ts_override=t0 + i * 0.05, node_gain=1.0)
-            self.pipeline.process_frame(frame, hint_pose="empty", layout=self.layout)
+        for nid in (1, 2, 3):
+            for i in range(25):
+                frame = self.simulator.next_frame(node_id=nid, ts_override=t0 + i * 0.05, node_gain=1.0)
+                if i == 0:
+                    self.pipeline.process_frame(frame, hint_pose="empty", layout=self.layout)
+                else:
+                    self.pipeline.process_frame(frame, hint_pose="empty", layout=self.layout)
+        self.pipeline.start_calibration(25)
+        for nid in (1, 2, 3):
+            for i in range(25):
+                frame = self.simulator.next_frame(node_id=nid, ts_override=t0 + 1.3 + i * 0.05, node_gain=1.0)
+                self.pipeline.process_frame(frame, hint_pose="empty", layout=self.layout)
         self.simulator.set_scenario(prev_scenario)
 
     async def start(self) -> None:
@@ -197,6 +210,7 @@ class RuViewRuntime:
         self._running = False
         self.stop_recording()
         self.serial_reader.stop()
+        self.integrations.stop_mqtt()
         if self._udp_transport is not None:
             self._udp_transport.close()
             self._udp_transport = None
@@ -266,7 +280,7 @@ class RuViewRuntime:
 
     async def _replay_loop(self) -> None:
         while self._running:
-            if self.mode == "replay" and self.replay_records:
+            if self.mode == "replay" and self.replay_records and not self.replay_paused:
                 if self.replay_index >= len(self.replay_records):
                     if self.replay_loop:
                         self.replay_index = 0
@@ -298,7 +312,7 @@ class RuViewRuntime:
                     await self._broadcast(telemetry)
                 await asyncio.sleep(max(0.015, 0.05 / max(0.25, self.replay_speed)))
             else:
-                await asyncio.sleep(0.12)
+                await asyncio.sleep(0.10)
 
     async def _dispatch_loop(self) -> None:
         while self._running:
@@ -327,12 +341,16 @@ class RuViewRuntime:
                 "active": self.guided_label is not None,
                 "label": self.guided_label,
                 "remaining_s": guided_rem,
+                "queue_remaining": len(self.guided_queue),
             },
             "rf_model": self.pipeline.rf_classifier.summary(),
             "security": self.allowlist.status(),
+            "integrations": self.integrations.status(),
             "history_summary": self.history.summary(minutes=60),
             "replay": {
                 "active": self.mode == "replay",
+                "paused": self.replay_paused,
+                "speed": self.replay_speed,
                 "file": self.replay_file,
                 "index": self.replay_index,
                 "total": len(self.replay_records),
@@ -341,8 +359,14 @@ class RuViewRuntime:
 
     async def _broadcast(self, telemetry: dict) -> None:
         self.history.maybe_record_telemetry(telemetry)
+        self.integrations.publish_state(telemetry)
         if not self.clients:
             return
+        now_m = time.monotonic()
+        min_gap = 1.0 / max(1.0, self.ui_max_hz)
+        if (now_m - self._last_broadcast_ts) < min_gap:
+            return
+        self._last_broadcast_ts = now_m
         payload = json.dumps(self._enrich(telemetry))
         dead: list[WebSocket] = []
         for ws in list(self.clients):
@@ -364,6 +388,7 @@ class RuViewRuntime:
             "breathing_bpm": telemetry["breathing_bpm"],
             "rf_features": telemetry.get("rf_features"),
             "label": label,
+            "notes": self.guided_notes or None,
             "scenario": self.simulator.scenario if self.mode == "sim" else None,
         }
         self._recording_file.write(json.dumps(record) + "\n")
@@ -372,16 +397,29 @@ class RuViewRuntime:
 
         if self.guided_label is not None and time.time() >= self.guided_end_ts:
             finished_label = self.guided_label
-            info = self.stop_recording()
-            self.guided_label = None
-            self.guided_end_ts = 0.0
-            if info:
+            if self.guided_queue:
+                next_label, next_dur = self.guided_queue.pop(0)
+                self.guided_label = next_label
+                self.guided_end_ts = time.time() + next_dur
+                if self.mode == "sim" and next_label in SCENARIOS:
+                    self.simulator.set_scenario(next_label)
                 self.pipeline._log_event(
                     "training",
-                    f"Guided capture saved: {finished_label} ({info['frames']} frames)",
+                    f"Sequence step: {finished_label} → {next_label} ({int(next_dur)}s)",
                     time.time(),
-                    "ok",
+                    "info",
                 )
+            else:
+                info = self.stop_recording()
+                self.guided_label = None
+                self.guided_end_ts = 0.0
+                if info:
+                    self.pipeline._log_event(
+                        "training",
+                        f"Guided capture saved: {info['file']} ({info['frames']} frames)",
+                        time.time(),
+                        "ok",
+                    )
 
     def start_recording(self, prefix: Optional[str] = None) -> str:
         if self._recording_file is not None and self.recording_path is not None:
@@ -395,17 +433,44 @@ class RuViewRuntime:
         self.recording_frames = 0
         return self.recording_path
 
-    def start_guided_capture(self, label: str, duration_s: float = 6.0) -> str:
+    def start_guided_capture(self, label: str, duration_s: float = 6.0, notes: str = "") -> str:
         if label not in VALID_LABELS:
             raise ValueError(f"Unsupported label: {label}")
         if self._recording_file is not None:
             self.stop_recording()
         dur = max(2.0, min(60.0, float(duration_s)))
+        self.guided_queue = []
+        self.guided_notes = notes.strip()[:120]
         self.guided_label = label
         self.guided_end_ts = time.time() + dur
         filename = self.start_recording(prefix=f"labeled_{label}")
         self.pipeline._log_event(
             "training", f"Guided RF capture started: {label} ({int(dur)}s)", time.time(), "info"
+        )
+        return filename
+
+    def start_guided_sequence(
+        self, labels: List[str], duration_s: float = 5.0, notes: str = ""
+    ) -> str:
+        clean = [lbl for lbl in labels if lbl in VALID_LABELS]
+        if not clean:
+            raise ValueError("No valid labels supplied for guided sequence")
+        if self._recording_file is not None:
+            self.stop_recording()
+        dur = max(2.0, min(30.0, float(duration_s)))
+        first = clean[0]
+        self.guided_queue = [(lbl, dur) for lbl in clean[1:]]
+        self.guided_notes = notes.strip()[:120]
+        self.guided_label = first
+        self.guided_end_ts = time.time() + dur
+        if self.mode == "sim" and first in SCENARIOS:
+            self.simulator.set_scenario(first)
+        filename = self.start_recording(prefix="sequence_rf")
+        self.pipeline._log_event(
+            "training",
+            f"Sequence wizard started: {len(clean)} steps ({int(dur)}s each)",
+            time.time(),
+            "info",
         )
         return filename
 
@@ -418,6 +483,8 @@ class RuViewRuntime:
         self.recording_path = None
         self.guided_label = None
         self.guided_end_ts = 0.0
+        self.guided_queue = []
+        self.guided_notes = ""
         return info
 
     def train_rf_model(self, bootstrap: bool = True) -> dict:
@@ -463,7 +530,7 @@ class RuViewRuntime:
         self.pipeline.rf_classifier.save(MODEL_PATH)
         self.pipeline._log_event(
             "training",
-            f"RF classifier trained ({summary['total_samples']} samples, acc {int(summary['train_accuracy']*100)}%)",
+            f"RF classifier trained ({summary['total_samples']} samples, VAL {int(summary['val_accuracy']*100)}% / TR {int(summary['train_accuracy']*100)}%)",
             time.time(),
             "ok",
         )
@@ -577,6 +644,8 @@ def create_app(
             "presence_threshold": runtime.pipeline.presence_threshold,
             "through_wall": runtime.layout.get("wall_enabled", True),
             "sim_nodes": runtime.sim_nodes,
+            "agc_enabled": runtime.pipeline.agc_enabled,
+            "mask_null_subcarriers": runtime.pipeline.mask_null_subcarriers,
         }
 
     @app.post("/api/config")
@@ -588,6 +657,10 @@ def create_app(
             runtime.layout["wall_enabled"] = req.through_wall
         if req.sim_nodes is not None:
             runtime.sim_nodes = 1 if req.sim_nodes <= 1 else 3
+        if req.agc_enabled is not None:
+            runtime.pipeline.agc_enabled = req.agc_enabled
+        if req.mask_null_subcarriers is not None:
+            runtime.pipeline.mask_null_subcarriers = req.mask_null_subcarriers
         return await get_config()
 
     # Room layout API
@@ -682,9 +755,20 @@ def create_app(
             raise HTTPException(status_code=400, detail=msg)
         return {"ok": True, "message": msg, "status": runtime.status()}
 
+    @app.post("/api/replay/control")
+    async def control_replay(req: ReplayControlRequest) -> dict:
+        if req.paused is not None:
+            runtime.replay_paused = bool(req.paused)
+        if req.speed is not None:
+            runtime.replay_speed = max(0.25, min(4.0, float(req.speed)))
+        if req.seek_index is not None and runtime.replay_records:
+            runtime.replay_index = max(0, min(len(runtime.replay_records) - 1, int(req.seek_index)))
+        return {"ok": True, "status": runtime.status()}
+
     @app.post("/api/replay/stop")
     async def stop_replay() -> dict:
         runtime.stop_replay()
+        runtime.replay_paused = False
         return {"ok": True, "status": runtime.status()}
 
     # Pure-RF Guided Labeling & Classifier Training API
@@ -698,6 +782,7 @@ def create_app(
                 "remaining_s": max(0.0, round(runtime.guided_end_ts - time.time(), 1))
                 if runtime.guided_label
                 else 0.0,
+                "queue_remaining": len(runtime.guided_queue),
             },
             "valid_labels": list(VALID_LABELS),
         }
@@ -710,10 +795,20 @@ def create_app(
             raise HTTPException(status_code=400, detail=str(exc))
         return {"ok": True, "file": filename, "label": req.label, "duration_s": req.duration_s}
 
+    @app.post("/api/training/guided/sequence")
+    async def guided_sequence(req: GuidedSequenceRequest) -> dict:
+        try:
+            filename = runtime.start_guided_sequence(
+                req.labels, duration_s=req.duration_s, notes=req.notes
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        return {"ok": True, "file": filename, "steps": len(req.labels)}
+
     @app.post("/api/training/train")
     async def train_model(req: TrainRequest) -> dict:
         try:
-            summary = runtime.train_rf_model(bootstrap=req.bootstrap)
+            summary = await asyncio.to_thread(runtime.train_rf_model, req.bootstrap)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
         return {"ok": True, "model": summary}
@@ -810,6 +905,10 @@ def create_app(
                         runtime.layout["wall_enabled"] = msg["through_wall"]
                     if isinstance(msg.get("sim_nodes"), int):
                         runtime.sim_nodes = 1 if msg["sim_nodes"] <= 1 else 3
+                    if isinstance(msg.get("agc_enabled"), bool):
+                        runtime.pipeline.agc_enabled = msg["agc_enabled"]
+                    if isinstance(msg.get("mask_null_subcarriers"), bool):
+                        runtime.pipeline.mask_null_subcarriers = msg["mask_null_subcarriers"]
                 elif cmd == "layout" and isinstance(msg.get("layout"), dict):
                     runtime.layout = save_layout(LAYOUT_PATH, msg["layout"])
                     runtime.simulator.through_wall = bool(runtime.layout.get("wall_enabled", True))
@@ -820,13 +919,40 @@ def create_app(
                 elif cmd == "guided_start" and isinstance(msg.get("label"), str):
                     try:
                         runtime.start_guided_capture(
-                            msg["label"], duration_s=float(msg.get("duration_s", 6.0))
+                            msg["label"],
+                            duration_s=float(msg.get("duration_s", 6.0)),
+                            notes=str(msg.get("notes", "")),
+                        )
+                    except ValueError:
+                        pass
+                elif cmd == "guided_sequence" and isinstance(msg.get("labels"), list):
+                    try:
+                        runtime.start_guided_sequence(
+                            [str(x) for x in msg["labels"]],
+                            duration_s=float(msg.get("duration_s", 5.0)),
+                            notes=str(msg.get("notes", "")),
                         )
                     except ValueError:
                         pass
                 elif cmd == "train_rf":
                     try:
-                        runtime.train_rf_model(bootstrap=bool(msg.get("bootstrap", True)))
+                        await asyncio.to_thread(
+                            runtime.train_rf_model, bool(msg.get("bootstrap", True))
+                        )
+                    except ValueError:
+                        pass
+                elif cmd == "replay_control":
+                    if isinstance(msg.get("paused"), bool):
+                        runtime.replay_paused = msg["paused"]
+                    if isinstance(msg.get("speed"), (int, float)):
+                        runtime.replay_speed = max(0.25, min(4.0, float(msg["speed"])))
+                    if isinstance(msg.get("seek_index"), int) and runtime.replay_records:
+                        runtime.replay_index = max(
+                            0, min(len(runtime.replay_records) - 1, msg["seek_index"])
+                        )
+                elif cmd == "allowlist" and isinstance(msg.get("cidrs"), list):
+                    try:
+                        runtime.allowlist.set_cidrs([str(c) for c in msg["cidrs"]])
                     except ValueError:
                         pass
                 elif cmd == "replay_start" and isinstance(msg.get("file"), str):
@@ -837,6 +963,7 @@ def create_app(
                     )
                 elif cmd == "replay_stop":
                     runtime.stop_replay()
+                    runtime.replay_paused = False
         except WebSocketDisconnect:
             pass
         finally:
