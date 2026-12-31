@@ -20,7 +20,7 @@ from .integrations import IntegrationManager, build_home_assistant_discovery
 from .protocol import CSIFrame, decode_rvcsi_packet, parse_csi_csv_line
 from .rf_classifier import VALID_LABELS
 from .room_layout import DEFAULT_LAYOUT, load_layout, save_layout
-from .security import UDPAllowlist
+from .security import TXMacFilter, UDPAllowlist
 from .serial_reader import SerialCSIReader, list_serial_ports
 from .signal_processing import CSIPipeline
 from .simulator import SCENARIOS, CSISimulator
@@ -77,6 +77,10 @@ class TrainRequest(BaseModel):
 
 class AllowlistRequest(BaseModel):
     cidrs: List[str]
+
+
+class TXMacFilterRequest(BaseModel):
+    macs: List[str]
 
 
 class UDPProtocol(asyncio.DatagramProtocol):
@@ -154,6 +158,7 @@ class RuViewRuntime:
         self.history = HistoryStore(HISTORY_DB_PATH, sample_interval_s=1.5)
         self.integrations = IntegrationManager(INTEGRATIONS_PATH)
         self.allowlist = UDPAllowlist()
+        self.tx_mac_filter = TXMacFilter()
         self.pipeline.on_event = self._on_pipeline_event
 
         # Replay & UI broadcast throttling state
@@ -232,6 +237,8 @@ class RuViewRuntime:
 
     def _enqueue_external_frame(self, frame: CSIFrame) -> None:
         if self.mode not in {"udp", "serial"}:
+            return
+        if not self.tx_mac_filter.check(frame.mac):
             return
         if self._frame_queue.full():
             try:
@@ -345,6 +352,7 @@ class RuViewRuntime:
             },
             "rf_model": self.pipeline.rf_classifier.summary(),
             "security": self.allowlist.status(),
+            "tx_mac_filter": self.tx_mac_filter.status(),
             "integrations": self.integrations.status(),
             "history_summary": self.history.summary(minutes=60),
             "replay": {
@@ -861,6 +869,18 @@ def create_app(
             raise HTTPException(status_code=400, detail=f"Invalid CIDR: {exc}")
         return runtime.allowlist.status()
 
+    @app.get("/api/security/tx-macs")
+    async def get_tx_macs() -> dict:
+        return runtime.tx_mac_filter.status()
+
+    @app.post("/api/security/tx-macs")
+    async def set_tx_macs(req: TXMacFilterRequest) -> dict:
+        try:
+            runtime.tx_mac_filter.set_macs(req.macs)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        return runtime.tx_mac_filter.status()
+
     @app.post("/api/ingest/csv")
     async def ingest_csv(body: Dict[str, str]) -> JSONResponse:
         """Accept a single Espressif CSI_DATA CSV line over HTTP for quick testing."""
@@ -868,6 +888,8 @@ def create_app(
         frame = parse_csi_csv_line(line)
         if frame is None:
             raise HTTPException(status_code=400, detail="Invalid CSI_DATA line")
+        if not runtime.tx_mac_filter.check(frame.mac):
+            return JSONResponse({"ok": True, "filtered": True, "mac": frame.mac})
         telemetry = runtime.pipeline.process_frame(frame, layout=runtime.layout)
         await runtime._broadcast(telemetry)
         return JSONResponse({"ok": True, "subcarriers": frame.num_subcarriers})
@@ -953,6 +975,11 @@ def create_app(
                 elif cmd == "allowlist" and isinstance(msg.get("cidrs"), list):
                     try:
                         runtime.allowlist.set_cidrs([str(c) for c in msg["cidrs"]])
+                    except ValueError:
+                        pass
+                elif cmd == "tx_macs" and isinstance(msg.get("macs"), list):
+                    try:
+                        runtime.tx_mac_filter.set_macs([str(m) for m in msg["macs"]])
                     except ValueError:
                         pass
                 elif cmd == "replay_start" and isinstance(msg.get("file"), str):

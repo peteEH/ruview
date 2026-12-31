@@ -95,6 +95,9 @@
   const mqttSaveBtn = document.getElementById("mqtt-save-btn");
   const allowlistInputEl = document.getElementById("allowlist-input");
   const allowlistSaveBtn = document.getElementById("allowlist-save-btn");
+  const txMacInputEl = document.getElementById("tx-mac-input");
+  const txMacSaveBtn = document.getElementById("tx-mac-save-btn");
+  const txMacSummaryEl = document.getElementById("tx-mac-summary");
 
   const canvases = {
     spatial: document.getElementById("spatial-canvas"),
@@ -472,6 +475,19 @@
         .filter(Boolean);
       sendCommand("allowlist", { cidrs }, "/api/security/allowlist");
       if (allowlistSummaryEl) allowlistSummaryEl.textContent = `CIDRs: ${cidrs.join(", ")}`;
+    });
+  }
+
+  if (txMacSaveBtn && txMacInputEl) {
+    txMacSaveBtn.addEventListener("click", () => {
+      const macs = txMacInputEl.value
+        .split(",")
+        .map((s) => s.trim())
+        .filter(Boolean);
+      sendCommand("tx_macs", { macs }, "/api/security/tx-macs");
+      if (txMacSummaryEl) {
+        txMacSummaryEl.textContent = macs.length ? `TX MAC: ${macs.join(", ")}` : "TX MAC: all";
+      }
     });
   }
 
@@ -1239,6 +1255,13 @@
       if (allowlistSummaryEl && Array.isArray(d.security.cidrs)) {
         allowlistSummaryEl.textContent = `CIDRs: ${d.security.cidrs.join(", ")}`;
       }
+    }
+
+    if (d.tx_mac_filter && txMacSummaryEl) {
+      const tf = d.tx_mac_filter;
+      const pinned = tf.allowed_macs && tf.allowed_macs.length > 0 ? tf.allowed_macs.join(", ") : "all";
+      const seenCount = Array.isArray(tf.seen_macs) ? tf.seen_macs.length : 0;
+      txMacSummaryEl.textContent = `TX MAC: ${pinned} · drop ${tf.dropped} (${seenCount} seen)`;
     }
 
     if (d.integrations && webhookStatusEl) {

@@ -74,4 +74,19 @@ menu "RuView CSI Node Configuration"
         help
             Rate limit for forwarding CSI frames to the host server.
 
+    config RUVIEW_PROMISCUOUS_MODE
+        bool "Enable promiscuous mode on RX node"
+        default y
+        help
+            Required on ESP32-S3/C3 to reliably capture CSI from airborne
+            ESP-NOW TX beacon broadcasts and non-unicast frames.
+
+    config RUVIEW_FILTER_TX_MAC
+        string "Filter CSI to specific TX MAC (optional)"
+        default ""
+        help
+            Optional transmitter MAC filter (e.g. "dc:da:0c:53:00:01") to lock
+            CSI capture strictly to your TX beacon or router. Leave empty to
+            accept all transmitters and filter dynamically on the host UI.
+
 endmenu

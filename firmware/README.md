@@ -48,3 +48,11 @@ Little-endian 32-byte header followed by `iq_len` signed `int8` bytes (`[I0, Q0,
 | 24 | 6 | `mac` | Transmitter MAC address |
 | 30 | 2 | `iq_len` | Number of following `int8` bytes |
 | 32 | `iq_len` | `iq` | Interleaved `I, Q` subcarrier samples |
+
+## Real-Hardware Bench Checklist
+
+- **Match Wi-Fi channel:** Lock your 2.4 GHz router to a fixed channel (e.g., `6`) and match `RUVIEW_WIFI_CHANNEL` on the TX Beacon.
+- **Unique node IDs:** Set `RUVIEW_NODE_ID` to `1`, `2`, `3`, ... on each RX board.
+- **Promiscuous mode:** Enabled by default (`RUVIEW_PROMISCUOUS_MODE=y`) so RX nodes reliably capture broadcast ESP-NOW beacon frames.
+- **TX MAC filter:** At boot, the TX Beacon logs its own MAC (`TX Beacon MAC: xx:xx:xx:xx:xx:xx`). Paste it into `RUVIEW_FILTER_TX_MAC` (firmware) or into the **TX MAC Filter** box in the RuView Web UI so neighbor Wi-Fi traffic never mixes into your baseline.
+- **Firewall & LAN:** Set `RUVIEW_HOST_IP` to your PC's LAN IPv4 (not `127.0.0.1`), disable AP/client isolation, and allow **inbound UDP port `5005`**.

@@ -408,8 +408,15 @@
         <button type="button" id="allowlist-save-btn" class="btn btn-secondary btn-sm">Update Allowlist</button>
       </div>
 
+      <div class="ops-row">
+        <label for="tx-mac-input" class="control-label">TX MAC</label>
+        <input id="tx-mac-input" type="text" class="select-input ops-input mono" placeholder="Optional beacon MAC(s), e.g. dc:da:0c:53:00:01">
+        <button type="button" id="tx-mac-save-btn" class="btn btn-secondary btn-sm">Pin MAC</button>
+      </div>
+
       <div class="ops-meta mono">
         <span id="allowlist-summary">CIDRs active</span>
+        <span id="tx-mac-summary">TX MAC: all</span>
         <span id="webhook-status">Webhook idle · MQTT off</span>
       </div>
     </section>

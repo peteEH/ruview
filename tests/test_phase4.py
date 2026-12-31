@@ -10,7 +10,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "server"))
 from ruview.history_store import HistoryStore
 from ruview.integrations import build_home_assistant_discovery
 from ruview.multi_target import MultiTargetTracker, find_heatmap_peaks
-from ruview.security import UDPAllowlist
+from ruview.security import TXMacFilter, UDPAllowlist, normalize_mac
 
 
 def test_history_store_telemetry_and_summary():
@@ -85,6 +85,22 @@ def test_udp_allowlist_filters_ips():
     st = allow.status()
     assert st["accepted"] == 2
     assert st["dropped"] == 1
+
+
+def test_tx_mac_filter_normalizes_and_filters():
+    assert normalize_mac("DC-DA-0C-53-00-01") == "dc:da:0c:53:00:01"
+    assert normalize_mac("not-a-mac") is None
+
+    f = TXMacFilter()
+    assert f.check("AA:BB:CC:DD:EE:01") is True  # empty filter accepts all
+    f.set_macs(["DC-DA-0C-53-00-01"])
+    assert f.check("dc:da:0c:53:00:01") is True
+    assert f.check("aa:bb:cc:dd:ee:02") is False
+    st = f.status()
+    assert st["allowed_macs"] == ["dc:da:0c:53:00:01"]
+    assert st["accepted"] == 2
+    assert st["dropped"] == 1
+    assert len(st["seen_macs"]) == 3
 
 
 def test_home_assistant_discovery_schema():

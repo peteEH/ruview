@@ -61,6 +61,23 @@ static const int WIFI_CONNECTED_BIT = BIT0;
 static volatile uint32_t s_seq = 0;
 static volatile int64_t s_last_forward_us = 0;
 static const int64_t MIN_INTERVAL_US = (1000000 / CONFIG_RUVIEW_TARGET_SAMPLE_HZ);
+static uint8_t s_filter_mac[6] = {0};
+static bool s_filter_mac_enabled = false;
+
+static bool parse_mac_string(const char *str, uint8_t out[6])
+{
+    if (!str || strlen(str) == 0) {
+        return false;
+    }
+    unsigned int b[6];
+    if (sscanf(str, "%x:%x:%x:%x:%x:%x", &b[0], &b[1], &b[2], &b[3], &b[4], &b[5]) != 6) {
+        return false;
+    }
+    for (int i = 0; i < 6; i++) {
+        out[i] = (uint8_t)(b[i] & 0xFF);
+    }
+    return true;
+}
 
 static void wifi_event_handler(void *arg, esp_event_base_t base, int32_t id, void *data)
 {
@@ -78,11 +95,16 @@ static void wifi_event_handler(void *arg, esp_event_base_t base, int32_t id, voi
 }
 
 /**
- * Keep CSI RX callback short and non-blocking: rate-limit, copy into queue, return.
+ * Keep CSI RX callback short and non-blocking: filter MAC, rate-limit, copy into queue, return.
  */
 static void csi_rx_callback(void *ctx, wifi_csi_info_t *info)
 {
     if (!info || !info->buf || info->len <= 0 || !s_csi_queue) {
+        return;
+    }
+
+    // Filter transmitter MAC before rate-limiting so neighbor traffic never steals a slot
+    if (s_filter_mac_enabled && memcmp(info->mac, s_filter_mac, 6) != 0) {
         return;
     }
 
@@ -109,7 +131,7 @@ static void csi_rx_callback(void *ctx, wifi_csi_info_t *info)
     pkt.hdr.iq_len = copy_len;
     memcpy(pkt.iq, info->buf, copy_len);
 
-    // Drop oldest if consumer falls behind rather than blocking Wi-Fi task
+    // Drop newest frame if queue is full rather than blocking the Wi-Fi task
     xQueueSend(s_csi_queue, &pkt, 0);
 }
 
@@ -192,6 +214,16 @@ static void start_rx_node(void)
     ESP_ERROR_CHECK(esp_wifi_set_ps(WIFI_PS_NONE)); // Disable modem sleep for steady CSI
     ESP_ERROR_CHECK(esp_wifi_start());
 
+    // Initialize optional TX MAC filter before enabling CSI callback
+    s_filter_mac_enabled = parse_mac_string(CONFIG_RUVIEW_FILTER_TX_MAC, s_filter_mac);
+    if (s_filter_mac_enabled) {
+        ESP_LOGI(TAG, "TX MAC filter active: %02x:%02x:%02x:%02x:%02x:%02x",
+                 s_filter_mac[0], s_filter_mac[1], s_filter_mac[2],
+                 s_filter_mac[3], s_filter_mac[4], s_filter_mac[5]);
+    } else if (strlen(CONFIG_RUVIEW_FILTER_TX_MAC) > 0) {
+        ESP_LOGW(TAG, "Invalid RUVIEW_FILTER_TX_MAC '%s', accepting all MACs", CONFIG_RUVIEW_FILTER_TX_MAC);
+    }
+
     // Configure CSI capture (L-LTF + HT-LTF gives 56-64+ subcarriers on S3/C3)
     wifi_csi_config_t csi_cfg = {
         .lltf_en = true,
@@ -206,11 +238,15 @@ static void start_rx_node(void)
     ESP_ERROR_CHECK(esp_wifi_set_csi_rx_cb(&csi_rx_callback, NULL));
     ESP_ERROR_CHECK(esp_wifi_set_csi(true));
 
-    // Also enable promiscuous RX filter for management/data frames to maximize capture rate
+#if CONFIG_RUVIEW_PROMISCUOUS_MODE
+    // Enable promiscuous RX mode so airborne ESP-NOW broadcast frames trigger CSI reliably
     wifi_promiscuous_filter_t filt = {
         .filter_mask = WIFI_PROMIS_FILTER_MASK_DATA | WIFI_PROMIS_FILTER_MASK_MGMT,
     };
-    esp_wifi_set_promiscuous_filter(&filt);
+    ESP_ERROR_CHECK(esp_wifi_set_promiscuous_filter(&filt));
+    ESP_ERROR_CHECK(esp_wifi_set_promiscuous(true));
+    ESP_LOGI(TAG, "Promiscuous mode enabled for CSI capture");
+#endif
 
     xTaskCreate(udp_sender_task, "udp_sender", 4096, NULL, 5, NULL);
 }
@@ -230,6 +266,12 @@ static void start_tx_beacon(void)
     ESP_ERROR_CHECK(esp_wifi_set_ps(WIFI_PS_NONE));
     ESP_ERROR_CHECK(esp_wifi_start());
     ESP_ERROR_CHECK(esp_wifi_set_channel(CONFIG_RUVIEW_WIFI_CHANNEL, WIFI_SECOND_CHAN_NONE));
+
+    uint8_t self_mac[6] = {0};
+    ESP_ERROR_CHECK(esp_wifi_get_mac(WIFI_IF_STA, self_mac));
+    ESP_LOGI(TAG, "TX Beacon MAC: %02x:%02x:%02x:%02x:%02x:%02x",
+             self_mac[0], self_mac[1], self_mac[2],
+             self_mac[3], self_mac[4], self_mac[5]);
 
     ESP_ERROR_CHECK(esp_now_init());
     esp_now_peer_info_t peer = { 0 };
