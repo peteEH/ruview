@@ -588,11 +588,13 @@ class CSIPipeline:
             delta_rms = 0.0
         node.prev_residual = residual
 
-        # Map physical metrics smoothly to [0..1] (AGC-normalized residuals use tighter sensitivity)
+        # Map physical metrics smoothly to [0..1] using per-node calibrated noise-floor deadbands
+        noise_rms = math.sqrt(sum(stds[k] * stds[k] for k in active_idx) / max(1, len(active_idx)))
+        motion_floor = min(1.6, 0.95 * noise_rms)
         z_scale = 2.4 if self.agc_enabled else 3.2
         m_scale = 4.2 if self.agc_enabled else 5.5
         raw_presence = max(0.0, min(1.0, (mean_z - 0.55) / z_scale))
-        raw_motion = max(0.0, min(1.0, delta_rms / m_scale))
+        raw_motion = max(0.0, min(1.0, (delta_rms - motion_floor) / m_scale))
 
         node.link_energy = round(0.75 * node.link_energy + 0.25 * raw_presence, 3)
         node.presence_ema = 0.82 * node.presence_ema + 0.18 * raw_presence

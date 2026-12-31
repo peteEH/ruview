@@ -31,6 +31,7 @@ class CSISimulator:
         self._rng = random.Random(seed)
         self._node_seq: Dict[int, int] = {}
         self._start = time.monotonic()
+        self._override_origin: float | None = None
 
         # Static room multipath channel profile H0(f_k)
         self._base_amp = [
@@ -58,8 +59,14 @@ class CSISimulator:
     ) -> CSIFrame:
         seq = self._node_seq.get(node_id, 0) + 1
         self._node_seq[node_id] = seq
-        t = (ts_override - self._start) if ts_override is not None else (time.monotonic() - self._start)
-        now = ts_override if ts_override is not None else time.time()
+        if ts_override is not None:
+            if self._override_origin is None:
+                self._override_origin = ts_override
+            t = ts_override - self._override_origin
+            now = ts_override
+        else:
+            t = time.monotonic() - self._start
+            now = time.time()
 
         wall_atten = 0.80 if self.through_wall else 1.0
         noise_std = 0.45 if self.through_wall else 0.32

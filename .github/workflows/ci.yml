@@ -18,3 +18,32 @@ jobs:
         run: pip install -r server/requirements.txt
       - name: Run unit tests
         run: pytest -v tests/
+
+  firmware:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: esp32s3
+            role: rx
+          - target: esp32c3
+            role: rx
+          - target: esp32c3
+            role: tx
+    container:
+      image: espressif/idf:v5.3.2
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build ${{ matrix.target }} (${{ matrix.role }}) firmware
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          source /opt/esp/idf/export.sh
+          cd firmware
+          if [ "${{ matrix.role }}" = "tx" ]; then
+            printf '\nCONFIG_RUVIEW_ROLE_TX_BEACON=y\n' >> sdkconfig.defaults
+          fi
+          idf.py set-target ${{ matrix.target }}
+          idf.py build

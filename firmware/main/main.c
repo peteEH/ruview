@@ -113,6 +113,7 @@ static void csi_rx_callback(void *ctx, wifi_csi_info_t *info)
     xQueueSend(s_csi_queue, &pkt, 0);
 }
 
+#if CONFIG_RUVIEW_SERIAL_CSV
 static void print_csv_frame(const rvcsi_packet_t *pkt)
 {
     printf("CSI_DATA,%u,%02x:%02x:%02x:%02x:%02x:%02x,%d,%u,%u,%u,%d,%" PRIu64 ",%u,\"[",
@@ -132,6 +133,7 @@ static void print_csv_frame(const rvcsi_packet_t *pkt)
     }
     printf("]\"\n");
 }
+#endif
 
 static void udp_sender_task(void *arg)
 {
